@@ -25,6 +25,11 @@ namespace DynamicHelmetHair
 		static void               SetEnableNPCs(bool a_enabled);
 		static void               SetFollowersOnly(bool a_followersOnly);
 		static void               RefreshAllActiveActors();
+
+		// Whether the current settings leave this actor's hair under open headgear to this plugin. Ignores
+		// fMaxNPCDistance: an NPC out of range is still ours, and gets its fit when it comes near.
+		[[nodiscard]] static bool HandlesActor(RE::Actor* a_actor);
+
 		static void               OnPlayerUpdateTick(RE::PlayerCharacter* a_player);
 		static void               OnPlayerItemEquippedSync(RE::PlayerCharacter* a_player);
 		static void               OnNPC3DAttached(RE::Character* a_npc);

@@ -128,6 +128,13 @@ namespace DynamicHelmetHair::SMFMenu
 			}
 			HelpText("Hair under the helmet stays visible through its gaps; only hair that would still reach outside the helmet after tucking is hidden (default: on).");
 
+			bool easeAtOpenings = Settings::IsEaseHairAtOpenings();
+			if (ImGuiMCP::Checkbox("Ease Hair Out of Openings", &easeAtOpenings)) {
+				Settings::SetEaseHairAtOpenings(easeAtOpenings);
+				fittingChanged = true;
+			}
+			HelpText("Hair comes out from under the edge of the face opening and eye holes gradually, lying over the face, instead of sticking out there at its full height (default: on).");
+
 			bool cullCovered = Settings::IsCullCoveredSmpHair();
 			if (ImGuiMCP::Checkbox("Hide All SMP Hair Under Helmet", &cullCovered)) {
 				Settings::SetCullCoveredSmpHair(cullCovered);
@@ -183,6 +190,13 @@ namespace DynamicHelmetHair::SMFMenu
 				HeadgearInspector::RefreshAllActiveActors();
 			}
 			HelpText("Controls how hair behaves under hoods, cowls, and hooded robes.");
+
+			bool hoodPhysics = Settings::IsHoodHairPhysics();
+			if (ImGuiMCP::Checkbox("Hair Physics Under Hoods", &hoodPhysics)) {
+				Settings::SetHoodHairPhysics(hoodPhysics);
+				HeadgearInspector::RefreshAllActiveActors();
+			}
+			HelpText("HDT-SMP hair keeps moving under hoods in Hood Hair Mode 1 (default: on). Turn it off to hold covered hair still when it swings through a hood or its mask.");
 
 			ImGuiMCP::Spacing();
 

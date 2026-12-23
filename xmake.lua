@@ -3,7 +3,7 @@ includes("lib/commonlibsse-ng")
 
 -- set project constants
 set_project("DynamicHelmetHair")
-set_version("1.3.8")
+set_version("1.4.0")
 set_license("GPL-3.0")
 set_languages("c++23")
 set_warnings("allextra")
@@ -66,5 +66,14 @@ target("HeadgearAppearanceGuardTest")
     set_kind("binary")
     set_languages("c++23")
     add_files("tests/HeadgearAppearanceGuardTest.cpp")
+    add_includedirs("src")
+target_end()
+
+-- Dynamic Helmet Hair and Hair Positioner sharing one hair buffer; does not require a game process.
+target("HairBaseTrackingTest")
+    set_default(false)
+    set_kind("binary")
+    set_languages("c++23")
+    add_files("tests/HairBaseTrackingTest.cpp")
     add_includedirs("src")
 target_end()

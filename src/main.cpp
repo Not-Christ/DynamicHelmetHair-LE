@@ -109,6 +109,14 @@ namespace
 	}
 }
 
+// For other plugins that fit hair under headgear (Weapon and Armor Destruction): true when this plugin fits this actor's
+// hair under open helmets, so they can leave it alone. Main thread only. The answer changes with the user's settings.
+// Find it with GetProcAddress(GetModuleHandleA("DynamicHelmetHair.dll"), "DHH_IsHandlingActor"); keep the name and signature.
+extern "C" __declspec(dllexport) bool DHH_IsHandlingActor(RE::Actor* a_actor)
+{
+	return DynamicHelmetHair::HeadgearInspector::HandlesActor(a_actor);
+}
+
 SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 {
 	SKSE::Init(a_skse, SKSE::InitInfo{ .log = false });

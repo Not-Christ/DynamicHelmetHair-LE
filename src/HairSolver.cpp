@@ -6,6 +6,7 @@
 // Modding Exception. See LICENSE.txt and EXCEPTIONS.md for details.
 
 #include "HairSolver.h"
+#include "HairBaseTracking.h"
 #include "HeadgearInspector.h"
 #include "Settings.h"
 
@@ -671,6 +672,24 @@ namespace DynamicHelmetHair::HairSolver
 			std::uint32_t                          sentinelIndex{ 0 };
 			bool                                   isDeformed{ false };
 			bool                                   hasActiveDeformation{ false };
+
+			// Sharing the buffer with a mod that moves the hair (see HairBaseTracking.h).
+			bool                             hadMorphBase{ false };     // FaceGen base positions present at capture
+			bool                             originalChanged{ false };  // originalPositions was updated: needs a new fit
+			HairBase::TakenFit<RE::NiPoint3> takenFit;
+		};
+
+		// Tells whether another mod rewrote a partition's vertices after we swapped its vertex buffer. Such a mod (Hair
+		// Positioner) writes rawVertexData and uploads it to whatever buffer is in the slot, i.e. over our fit, and it
+		// may write the very same values again. So one coordinate is nudged by the smallest step a float can take:
+		// invisible, but gone after any rewrite. Put back when the fit is taken off.
+		struct RawVertexMark
+		{
+			RE::BSGraphics::TriShape* triShape{ nullptr };  // null: not marked
+			const std::uint8_t*       rawVertexData{ nullptr };
+			std::uint32_t             offset{ 0 };
+			std::uint32_t             original{ 0 };  // float bits
+			std::uint32_t             marked{ 0 };
 		};
 
 		// Buffer ownership for the swaps below. A TriShape's vertexBuffer/indexBuffer slot owns one COM reference
@@ -685,6 +704,7 @@ namespace DynamicHelmetHair::HairSolver
 		// Despite the name, also holds the weight-locked VB copies of dynamic SMP hair (ApplyCoveredSmpHairLock).
 		struct StaticHairVBBackup
 		{
+			RawVertexMark                          mark;
 			std::string                            shapeName;
 			RE::NiPointer<RE::BSGeometry>          shapeRef;
 			RE::NiPointer<RE::NiSkinPartition>     partitionRef;
@@ -727,12 +747,47 @@ namespace DynamicHelmetHair::HairSolver
 			return a_geom && a_geom->GetGeometryRuntimeData().rendererData == a_td;
 		}
 
+		// Only for a TriShape its owner still lists (IsTriShapeStillOwned).
+		bool IsRawVertexMarkIntact(const RawVertexMark& a_mark) noexcept
+		{
+			if (!a_mark.triShape) {
+				return true;
+			}
+			if (a_mark.triShape->rawVertexData != a_mark.rawVertexData) {
+				return false;
+			}
+			std::uint32_t bits = 0;
+			std::memcpy(&bits, a_mark.rawVertexData + a_mark.offset, sizeof(bits));
+			return bits == a_mark.marked;
+		}
+
+		// a_offset: a float coordinate of some vertex in a_td's raw vertex data.
+		RawVertexMark MarkRawVertices(RE::BSGraphics::TriShape* a_td, std::uint32_t a_offset) noexcept
+		{
+			float value = 0.0f;
+			std::memcpy(&value, a_td->rawVertexData + a_offset, sizeof(value));
+			if (!std::isfinite(value)) {
+				return {};
+			}
+			const float   nudged = std::nextafter(value, value > 0.0f ? 0.0f : 1.0f);
+			RawVertexMark mark;
+			mark.triShape = a_td;
+			mark.rawVertexData = a_td->rawVertexData;
+			mark.offset = a_offset;
+			mark.original = std::bit_cast<std::uint32_t>(value);
+			mark.marked = std::bit_cast<std::uint32_t>(nudged);
+			std::memcpy(a_td->rawVertexData + a_offset, &nudged, sizeof(nudged));
+			return mark;
+		}
+
 		struct ActorSolverState
 		{
 			RE::BSFaceGenNiNode*                                        faceNode{ nullptr };
 			std::unordered_map<const RE::BSDynamicTriShape*, HairBackup> dynamicBackups;
 			std::vector<StaticHairVBBackup>                             staticBackups;
 			std::vector<HairIBBackup>                                   ibBackups;
+			// The skin partition each static hair piece had at the last solve, to notice another mod replacing it.
+			std::vector<std::pair<RE::NiPointer<RE::BSGeometry>, RE::NiPointer<RE::NiSkinPartition>>> solvedPartitions;
 			bool                                                        hasActiveDynamicDeformation{ false };
 			// Key of everything the applied open-helmet fit was solved from (see ApplyAntiClipping), or 0 when there is
 			// none or it was not fully applied. A new solve with the same key and the fit still in place is skipped.
@@ -785,6 +840,25 @@ namespace DynamicHelmetHair::HairSolver
 			g_activeDeformationCount.store(activeCount, std::memory_order_release);
 		}
 
+		// A new vertex buffer like a_like, filled from a_raw; the caller owns the returned reference. Null on failure.
+		REX::W32::ID3D11Buffer* CreateVertexBufferFromRaw(const std::uint8_t* a_raw, REX::W32::ID3D11Buffer* a_like)
+		{
+			auto* device = RE::BSGraphics::Renderer::GetDevice();
+			if (!device || !a_raw || !a_like) {
+				return nullptr;
+			}
+			REX::W32::D3D11_BUFFER_DESC desc{};
+			a_like->GetDesc(&desc);
+			desc.usage = REX::W32::D3D11_USAGE_DEFAULT;
+			desc.bindFlags = REX::W32::D3D11_BIND_VERTEX_BUFFER;
+			desc.cpuAccessFlags = 0;
+			desc.miscFlags = 0;
+			REX::W32::D3D11_SUBRESOURCE_DATA initData{};
+			initData.sysMem = a_raw;
+			REX::W32::ID3D11Buffer* buffer = nullptr;
+			return device->CreateBuffer(&desc, &initData, &buffer) >= 0 ? buffer : nullptr;
+		}
+
 		void RestoreActorStaticHairLocked(
 			RE::FormID                                        a_actorID,
 			ActorSolverState&                                 a_state,
@@ -794,6 +868,19 @@ namespace DynamicHelmetHair::HairSolver
 				WarnIfOffMainThread("RestoreActorStaticHair", a_actorID);
 			}
 			for (auto& entry : a_state.staticBackups) {
+				if (entry.mark.triShape && entry.origVB &&
+				    IsTriShapeStillOwned(entry.mark.triShape, entry.partitionRef.get(), entry.shapeRef.get())) {
+					if (IsRawVertexMarkIntact(entry.mark)) {
+						std::memcpy(entry.mark.triShape->rawVertexData + entry.mark.offset, &entry.mark.original, sizeof(entry.mark.original));
+					} else if (entry.mark.triShape->rawVertexData == entry.mark.rawVertexData) {
+						// Another mod moved the hair while our buffer was in the slot, so origVB never got the new
+						// positions. Hand back a buffer that has them.
+						if (auto* current = CreateVertexBufferFromRaw(entry.mark.rawVertexData, entry.origVB)) {
+							entry.origVB->Release();
+							entry.origVB = current;
+						}
+					}
+				}
 				for (auto* td : entry.patchedTriShapes) {
 					// Move the slot's reference back to origVB. If the engine replaced or freed this TriShape, it
 					// already released the slot's reference on deformedVB, so there is nothing to move.
@@ -867,26 +954,10 @@ namespace DynamicHelmetHair::HairSolver
 			a_state.ibBackups.clear();
 		}
 
-		// True while the fit recorded in a_state is still on this hair: each dynamic shape keeps the data block the fit
-		// was written to (the sentinel rewrites it if the engine overwrites it), and every vertex and index buffer the
-		// fit swapped in is still in its slot on the same skin partition.
-		bool IsAppliedFitIntactLocked(
-			const ActorSolverState&                    a_state,
-			const std::vector<RE::BSDynamicTriShape*>& a_dynamicHairShapes)
+		// True while every vertex and index buffer the fit swapped in is still in its slot, on the skin partition the
+		// geometry is using, and not written over by another mod.
+		bool AreSwappedBuffersIntactLocked(const ActorSolverState& a_state)
 		{
-			for (auto* shape : a_dynamicHairShapes) {
-				if (!shape || IsCollisionProxyGeometry(shape)) {
-					continue;
-				}
-				const auto it = a_state.dynamicBackups.find(shape);
-				if (it == a_state.dynamicBackups.end() ||
-				    it->second.shapeRef.get() != shape ||
-				    it->second.dynamicDataPtr != shape->GetDynamicTrishapeRuntimeData().dynamicData ||
-				    it->second.vertexCount != shape->GetTrishapeRuntimeData().vertexCount) {
-					return false;
-				}
-			}
-
 			const auto onSamePartition = [](const RE::BSGeometry* a_geom, const RE::NiSkinPartition* a_partition) {
 				if (!a_partition) {
 					return true;  // the buffers are the geometry's rendererData, checked by IsTriShapeStillOwned
@@ -904,6 +975,10 @@ namespace DynamicHelmetHair::HairSolver
 						return false;
 					}
 				}
+				if (entry.mark.triShape &&
+				    (!IsTriShapeStillOwned(entry.mark.triShape, entry.partitionRef.get(), geom) || !IsRawVertexMarkIntact(entry.mark))) {
+					return false;
+				}
 			}
 			for (const auto& entry : a_state.ibBackups) {
 				if (!entry.swapped) {
@@ -917,6 +992,28 @@ namespace DynamicHelmetHair::HairSolver
 				}
 			}
 			return true;
+		}
+
+		// True while the fit recorded in a_state is still on this hair: each dynamic shape keeps the data block the fit
+		// was written to (the sentinel rewrites it if the engine overwrites it), and the swapped buffers are in place.
+		bool IsAppliedFitIntactLocked(
+			const ActorSolverState&                    a_state,
+			const std::vector<RE::BSDynamicTriShape*>& a_dynamicHairShapes)
+		{
+			for (auto* shape : a_dynamicHairShapes) {
+				if (!shape || IsCollisionProxyGeometry(shape)) {
+					continue;
+				}
+				const auto it = a_state.dynamicBackups.find(shape);
+				if (it == a_state.dynamicBackups.end() ||
+				    it->second.shapeRef.get() != shape ||
+				    it->second.originalChanged ||
+				    it->second.dynamicDataPtr != shape->GetDynamicTrishapeRuntimeData().dynamicData ||
+				    it->second.vertexCount != shape->GetTrishapeRuntimeData().vertexCount) {
+					return false;
+				}
+			}
+			return AreSwappedBuffersIntactLocked(a_state);
 		}
 
 		bool IsAttachedUnderNode(const RE::NiNode* a_root, const RE::NiAVObject* a_target, int a_depth = 0) noexcept
@@ -1227,13 +1324,19 @@ namespace DynamicHelmetHair::HairSolver
 			}
 		}
 
+		// Leaves out see-through effect layers, such as the shadow behind the eye holes of the male Iron Helmet: they do not
+		// hold the hair in, and it shows through them. A headgear made of nothing else is used as it is.
 		std::vector<Triangle> ExtractHelmetTrianglesInHeadSpace(
 			RE::Actor*         a_actor,
 			RE::TESObjectARMO* a_openHeadgear,
 			bool               a_filterBodySlotTriangles,
-			AABB&              a_outHelmetAABB)
+			AABB&              a_outHelmetAABB,
+			bool&              a_outReshaped)
 		{
 			std::vector<Triangle> tris;
+			std::vector<Triangle> effectTris;
+			AABB                  effectAABB;
+			a_outReshaped = false;
 			if (!a_actor || !a_openHeadgear) {
 				return tris;
 			}
@@ -1272,18 +1375,43 @@ namespace DynamicHelmetHair::HairSolver
 						return RE::BSVisit::BSVisitControl::kContinue;
 					}
 
+					// Weapon and Armor Destruction shows a copy of the mesh data with vertices added, but leaves the partitions'
+					// own counts as they were. In a mesh as it was made, every vertex belongs to at least one partition.
+					const auto* skinInst = a_geom->GetGeometryRuntimeData().skinInstance.get();
+					if (const auto* skinPart = skinInst ? skinInst->skinPartition.get() : nullptr; skinPart && skinPart->partitions.data()) {
+						std::uint32_t partitionVerts = 0;
+						for (std::uint32_t p = 0; p < (std::min)(skinPart->numPartitions, 256u); ++p) {
+							partitionVerts += skinPart->partitions[p].vertices;
+						}
+						a_outReshaped = a_outReshaped || skinPart->vertexCount > partitionVerts;
+					}
+
+					const bool isEffect = netimmerse_cast<RE::BSEffectShaderProperty*>(a_geom->GetGeometryRuntimeData().shaderProperty.get()) != nullptr;
 					ExtractShapeTriangles(
 						a_geom,
 						skinToHeadBone,
 						a_filterBodySlotTriangles,
 						seenTriShapes,
-						tris,
-						a_outHelmetAABB);
+						isEffect ? effectTris : tris,
+						isEffect ? effectAABB : a_outHelmetAABB);
 					return RE::BSVisit::BSVisitControl::kContinue;
 				});
 			}
 
+			if (tris.empty() && !effectTris.empty()) {
+				a_outHelmetAABB = effectAABB;
+				return effectTris;
+			}
 			return tris;
+		}
+
+		// True when the headgear takes the slot the actor's race keeps its head in: the game then draws no head.
+		bool HidesHead(RE::Actor* a_actor, const RE::TESObjectARMO* a_headgear)
+		{
+			const auto*         race = a_actor->GetRace();
+			const auto&         biped = a_actor->GetBiped(false);
+			const std::uint32_t slot = race ? race->data.headObject.underlying() : static_cast<std::uint32_t>(RE::BIPED_OBJECTS::kHead);
+			return biped && slot < RE::BIPED_OBJECTS::kEditorTotal && biped->objects[slot].item == a_headgear;
 		}
 
 		bool ContainsCaseInsensitive(std::string_view a_haystack, std::string_view a_needle)
@@ -1600,6 +1728,7 @@ namespace DynamicHelmetHair::HairSolver
 			std::array<float, kBins>     rimT{};
 			std::array<bool, kBins>      hasRim{};
 			bool                         valid{ false };
+			bool                         hood{ false };  // fitted as a hood, which has no rim
 		};
 
 		std::size_t AzimuthToBin(float a_dx, float a_dy) noexcept
@@ -1625,8 +1754,9 @@ namespace DynamicHelmetHair::HairSolver
 		{
 			static constexpr std::size_t kBins = AzimuthalRimProfile::kBins;
 			static constexpr std::size_t kCylinderRows = 28;
-			static constexpr std::size_t kSphereRows = 24;
-			static constexpr float       kSphereStep = 2.5f * 0.01745329251994329577f;  // top row at 60 degrees
+			static constexpr std::size_t kSphereRows = 24;  // top row at 60 degrees
+			static constexpr std::size_t kCrownRows = 35;   // top row at 87.5 degrees (see FindBrokenShellEdge)
+			static constexpr float       kSphereStep = 2.5f * 0.01745329251994329577f;
 			static constexpr float       kTwoPi = 6.28318530717958647692f;
 
 			enum class Cell : std::uint8_t
@@ -1644,6 +1774,8 @@ namespace DynamicHelmetHair::HairSolver
 			std::vector<float> t;      // distance along the cell's ray to the shell or the closing surface
 			std::uint32_t      closedGaps{ 0 };
 			std::uint32_t      closedCells{ 0 };
+			// Per cell, 1 in an opening with metal all around, such as an eye hole; empty without any (see FindOpeningEdge).
+			std::vector<std::uint8_t> enclosed;
 
 			// Row cylinderRows - 1 (at the origin's height) is also the sphere's 0-degree row.
 			[[nodiscard]] std::size_t SphereBaseRow() const noexcept { return cylinderRows > 0 ? cylinderRows - 1 : 0; }
@@ -1677,6 +1809,35 @@ namespace DynamicHelmetHair::HairSolver
 					a_outRow = static_cast<float>(SphereBaseRow()) + elev / kSphereStep;
 				}
 				return a_outRow >= 0.0f && a_outRow <= static_cast<float>(rows - 1);
+			}
+
+			// True when the cell the push ray through a_vHead passes is set in a_flags (one per cell, or empty).
+			[[nodiscard]] bool IsSet(const std::vector<std::uint8_t>& a_flags, const RE::NiPoint3& a_vHead, const RE::NiPoint3& a_origin) const noexcept
+			{
+				float fr = 0.0f;
+				return a_flags.size() == cells.size() && FractionalRow(a_vHead, a_origin, fr) &&
+				       a_flags[Index(static_cast<std::size_t>(fr + 0.5f), AzimuthToBin(a_vHead.x - a_origin.x, a_vHead.y - a_origin.y))] != 0;
+			}
+
+			// a_values, one per cell, where the push ray through a_vHead passes; 0 outside the grid.
+			[[nodiscard]] float Interpolate(const std::vector<float>& a_values, const RE::NiPoint3& a_vHead, const RE::NiPoint3& a_origin) const noexcept
+			{
+				float fr = 0.0f;
+				if (a_values.size() != cells.size() || !FractionalRow(a_vHead, a_origin, fr)) {
+					return 0.0f;
+				}
+				float angle = std::atan2(a_vHead.y - a_origin.y, a_vHead.x - a_origin.x);
+				if (angle < 0.0f) {
+					angle += kTwoPi;
+				}
+				const float       fb = angle * (static_cast<float>(kBins) / kTwoPi) - 0.5f + static_cast<float>(kBins);  // bin centres sit at b + 0.5
+				const auto        b = static_cast<std::size_t>(fb);
+				const auto        r = static_cast<std::size_t>(fr);
+				const float       wb = fb - static_cast<float>(b);
+				const float       wr = fr - static_cast<float>(r);
+				const std::size_t above = (std::min)(r + 1, rows - 1);
+				return (1.0f - wr) * ((1.0f - wb) * a_values[Index(r, b % kBins)] + wb * a_values[Index(r, (b + 1) % kBins)]) +
+				       wr * ((1.0f - wb) * a_values[Index(above, b % kBins)] + wb * a_values[Index(above, (b + 1) % kBins)]);
 			}
 
 			// When the push ray through a_vHead leaves through a closed ear opening, the distance along it to the
@@ -1740,12 +1901,12 @@ namespace DynamicHelmetHair::HairSolver
 			}
 		};
 
-		// a_withSphereRows: also sample above the skull origin (needed only to close ear openings).
+		// a_sphereRows: rows to sample above the skull origin, or 0 for none (the rim profile alone needs none).
 		HelmetCoverGrid SampleHelmetCoverGrid(
 			const HelmetBVH&    a_helmetBVH,
 			const RE::NiPoint3& a_origin,
 			const AABB&         a_helmetAABB,
-			bool                a_withSphereRows)
+			std::size_t         a_sphereRows)
 		{
 			HelmetCoverGrid grid;
 			if (a_helmetBVH.Empty() || !a_helmetAABB.IsValid()) {
@@ -1756,7 +1917,7 @@ namespace DynamicHelmetHair::HairSolver
 				grid.zMin = a_helmetAABB.min.z;
 				grid.zStep = (a_origin.z - grid.zMin) / static_cast<float>(HelmetCoverGrid::kCylinderRows - 1);
 			}
-			grid.rows = a_withSphereRows ? grid.SphereBaseRow() + HelmetCoverGrid::kSphereRows + 1 : grid.cylinderRows;
+			grid.rows = a_sphereRows > 0 ? grid.SphereBaseRow() + a_sphereRows + 1 : grid.cylinderRows;
 			grid.cells.assign(grid.rows * HelmetCoverGrid::kBins, HelmetCoverGrid::Cell::kOpen);
 			grid.t.assign(grid.rows * HelmetCoverGrid::kBins, 0.0f);
 
@@ -1928,6 +2089,512 @@ namespace DynamicHelmetHair::HairSolver
 			return profile;
 		}
 
+		constexpr float kBrokenSideDifference = 0.4f;  // one side of the crown is this much more open than the other
+		constexpr float kBrokenEdgeSlope = 0.8f;       // how fast hair rises back to its own height away from the edge
+		constexpr float kBrokenEdgeLayer = 0.6f;       // pressed hair keeps its layers in order within this thickness
+		constexpr float kBrokenEdgeHeadRoom = 0.35f;   // and is not pressed closer to the skin than this
+		constexpr float kBrokenEdgeLap = 0.4f;         // hair may lie over the metal this close to the edge
+
+		constexpr float kBreakHalfWidth = 3.0f;        // a break wanders this far from the middle of the head
+		constexpr float kMinHoleArea = 1.0f;           // a damaged helmet has holes when this much metal is under the skin
+
+		// Where the shell of a broken helmet ends: along the half it has lost (Weapon and Armor Destruction splits worn
+		// helmets down the middle) and around its holes (CutSunkenMetal). The rim feather only eases hair below a rim, so
+		// along this edge full-height hair would stand right next to hair pressed under the metal.
+		struct BrokenShellEdge
+		{
+			struct Sample
+			{
+				RE::NiPoint3 pos;
+				float        t{ 0.0f };  // distance along its ray, as in HelmetCoverGrid
+			};
+			std::vector<Sample> samples;  // empty for a whole helmet
+
+			// How far along a ray that misses the shell hair may reach: level with the hair under the metal next to the
+			// edge, and higher the farther the ray passes from it.
+			[[nodiscard]] float Limit(const RE::NiPoint3& a_rayOrigin, const RE::NiPoint3& a_dir, float a_margin) const noexcept
+			{
+				float limit = (std::numeric_limits<float>::max)();
+				for (const auto& s : samples) {
+					const float away = (a_rayOrigin + a_dir * s.t - s.pos).Length();
+					limit = (std::min)(limit, s.t - a_margin + kBrokenEdgeSlope * away);
+				}
+				return limit;
+			}
+
+			[[nodiscard]] float Distance(const RE::NiPoint3& a_p) const noexcept
+			{
+				float best = (std::numeric_limits<float>::max)();
+				for (const auto& s : samples) {
+					best = (std::min)(best, (s.pos - a_p).SqrLength());
+				}
+				return std::sqrt(best);
+			}
+		};
+
+		constexpr float kUnderSkin = 0.08f;   // metal that clears the skin by no more than this counts as under it
+		constexpr float kLiningRoom = 0.40f;  // hair needs this much room between the skin and the outer layer
+
+		// Most helmets and hoods have a lining, which lies under the skin in places with the outer layer over it. That lining
+		// is not what holds the hair in: hair kept under it would leave bare skin wherever one can see in between the layers.
+		// For a push ray whose first metal is no farther out than the skin (a_skinT): true when it is such a lining, and where
+		// the outer layer is. a_hood: metal right on the skin is then the mask one sees, not the outside of a lining.
+		bool IsLiningUnderSkin(
+			const HelmetBVH&    a_helmetBVH,
+			const RE::NiPoint3& a_rayOrigin,
+			const RE::NiPoint3& a_dir,
+			float               a_skinT,
+			bool                a_hood,
+			float&              a_outOuterT) noexcept
+		{
+			return a_helmetBVH.IntersectClosest(a_rayOrigin, a_dir, a_skinT + (a_hood ? 0.0f : kUnderSkin), 64.0f, a_outOuterT) && a_outOuterT > a_skinT + kLiningRoom;
+		}
+
+		// True where the skin is the outermost surface: metal is only under it.
+		bool IsSkinOutside(const HelmetBVH& a_helmetBVH, const RE::NiPoint3& a_rayOrigin, const RE::NiPoint3& a_dir, float a_skinT) noexcept
+		{
+			float over = 0.0f;
+			return !a_helmetBVH.IntersectClosest(a_rayOrigin, a_dir, a_skinT, 64.0f, over);
+		}
+
+		// Presses everything past a_from into the space up to a_limit, keeping its order.
+		float PressBelow(float a_dist, float a_from, float a_limit) noexcept
+		{
+			const float room = a_limit - a_from;
+			return a_dist <= a_from ? a_dist : a_from + room * (1.0f - std::exp((a_from - a_dist) / room));
+		}
+
+		// True when the crown is covered on one side of the head and bare on the other, which no whole helmet is.
+		bool HasLostOneSide(const HelmetBVH& a_helmetBVH, const RE::NiPoint3& a_origin)
+		{
+			std::array<float, 2> open{};
+			std::array<float, 2> total{};
+			for (float elev = 20.0f; elev < 90.0f; elev += 5.0f) {
+				const float cosE = std::cos(elev * 0.01745329251994329577f);
+				const float sinE = std::sin(elev * 0.01745329251994329577f);
+				for (float azimuth = 4.0f; azimuth < 360.0f; azimuth += 8.0f) {
+					const float        cosA = std::cos(azimuth * 0.01745329251994329577f);
+					const float        sinA = std::sin(azimuth * 0.01745329251994329577f);
+					const std::size_t  side = cosA < 0.0f ? 1 : 0;
+					float              hitT = 0.0f;
+					const RE::NiPoint3 dir(cosA * cosE, sinA * cosE, sinE);
+					total[side] += cosE;
+					open[side] += a_helmetBVH.IntersectClosest(a_origin, dir, kMinHitDist, 64.0f, hitT) ? 0.0f : cosE;
+				}
+			}
+			return std::abs(open[0] / total[0] - open[1] / total[1]) > kBrokenSideDifference;
+		}
+
+		// A helmet without the metal that lies under the skin (CutSunkenMetal).
+		struct CutShell
+		{
+			HelmetBVH bvh;
+			float     holeArea{ 0.0f };  // how much of the outer shell was cut away with nothing left over it
+		};
+
+		constexpr float kCutPieceSize = 0.5f;     // triangles crossing the skin are cut into pieces this small
+		constexpr float kOuterMetalReach = 3.0f;  // metal this close outside a point covers it; farther out is an ornament
+
+		// Weapon and Armor Destruction seldom cuts holes in a helmet: it dents the metal until it is under the skin, and the
+		// skin in front of it is what makes it look broken. So metal under the skin is a hole, like the half a split helmet
+		// has lost: hair is not fitted under it. Cuts away the linings inside the head as well. A whole helmet hides hair
+		// pushed down to them, but next to a hole that leaves bare scalp.
+		CutShell CutSunkenMetal(const HelmetBVH& a_helmetBVH, const HelmetBVH& a_headBVH, const RE::NiPoint3& a_origin)
+		{
+			struct Corner
+			{
+				RE::NiPoint3 pos;
+				float        depth{ 0.0f };  // under the skin; negative outside the head
+			};
+			const auto rayTo = [&](const RE::NiPoint3& a_p, RE::NiPoint3& a_outOrigin, RE::NiPoint3& a_outDir) {
+				a_outOrigin = RE::NiPoint3(a_origin.x, a_origin.y, (std::min)(a_origin.z, a_p.z));
+				const RE::NiPoint3 vec = a_p - a_outOrigin;
+				const float        dist = vec.Length();
+				a_outDir = vec / (std::max)(dist, kMinRayDist);
+				return dist;
+			};
+			const auto cornerAt = [&](const RE::NiPoint3& a_p) {
+				RE::NiPoint3 rayOrigin;
+				RE::NiPoint3 dir;
+				const float  dist = rayTo(a_p, rayOrigin, dir);
+				float        skin = 0.0f;
+				if (dist < kMinRayDist) {
+					return Corner{ a_p, kMinRayDist };
+				}
+				return Corner{ a_p, a_headBVH.IntersectFarthest(rayOrigin, dir, kMinHitDist, 64.0f, skin) ? skin - dist : -dist };
+			};
+			// Neighbouring triangles share their corners, and a dented helmet has thousands.
+			std::unordered_map<std::uint64_t, float> depths;
+			const auto                               sharedCornerAt = [&](const RE::NiPoint3& a_p) {
+                const auto [it, isNew] = depths.try_emplace(FitHasher().Value(a_p).Finish(), 0.0f);
+                if (isNew) {
+                    it->second = cornerAt(a_p).depth;
+                }
+                return Corner{ a_p, it->second };
+			};
+			// Counts a piece cut away from the outer side of the shell, unless other metal still covers the skin there.
+			const auto holeAreaOf = [&](const Corner& a_a, const Corner& a_b, const Corner& a_c) {
+				const RE::NiPoint3 normal = (a_b.pos - a_a.pos).Cross(a_c.pos - a_a.pos);
+				RE::NiPoint3       rayOrigin;
+				RE::NiPoint3       dir;
+				const float        dist = rayTo((a_a.pos + a_b.pos + a_c.pos) / 3.0f, rayOrigin, dir);
+				const float        skin = dist + (a_a.depth + a_b.depth + a_c.depth) / 3.0f;
+				float              hitT = 0.0f;
+				if (normal.Dot(dir) <= 0.0f || a_helmetBVH.IntersectClosest(rayOrigin, dir, (std::max)(skin, kMinHitDist), skin + kOuterMetalReach, hitT)) {
+					return 0.0f;
+				}
+				return 0.5f * normal.Length();
+			};
+
+			struct Piece
+			{
+				Corner a, b, c;
+			};
+			CutShell              out;
+			std::vector<Triangle> tris;
+			std::vector<Piece>    pending;
+			std::vector<Piece>    kept;
+			tris.reserve(a_helmetBVH.Triangles().size());
+			for (const auto& tri : a_helmetBVH.Triangles()) {
+				bool cut = false;
+				kept.clear();
+				pending.push_back({ sharedCornerAt(tri.v0), sharedCornerAt(tri.v1), sharedCornerAt(tri.v2) });
+				while (!pending.empty()) {
+					Piece p = pending.back();
+					pending.pop_back();
+					const float ab = (p.b.pos - p.a.pos).Length();
+					const float bc = (p.c.pos - p.b.pos).Length();
+					const float ca = (p.a.pos - p.c.pos).Length();
+					const float size = (std::max)({ ab, bc, ca });
+					const float shallowest = (std::min)({ p.a.depth, p.b.depth, p.c.depth });
+					const float deepest = (std::max)({ p.a.depth, p.b.depth, p.c.depth });
+					// A piece that is farther from the skin than it is wide does not cross it.
+					if (size > kCutPieceSize && shallowest < 0.5f * size && deepest > -0.5f * size) {
+						if (bc >= ab && bc >= ca) {
+							p = { p.b, p.c, p.a };
+						} else if (ca > ab) {
+							p = { p.c, p.a, p.b };
+						}
+						const Corner mid = cornerAt((p.a.pos + p.b.pos) * 0.5f);
+						pending.push_back({ p.a, mid, p.c });
+						pending.push_back({ mid, p.b, p.c });
+					} else if (p.a.depth + p.b.depth + p.c.depth > 0.0f) {
+						cut = true;
+						out.holeArea += holeAreaOf(p.a, p.b, p.c);
+					} else {
+						kept.push_back(p);
+					}
+				}
+				if (!cut) {
+					tris.push_back(tri);
+					continue;
+				}
+				for (const auto& p : kept) {
+					Triangle t;
+					t.v0 = p.a.pos;
+					t.v1 = p.b.pos;
+					t.v2 = p.c.pos;
+					t.centroid = (t.v0 + t.v1 + t.v2) / 3.0f;
+					t.bounds.Expand(t.v0);
+					t.bounds.Expand(t.v1);
+					t.bounds.Expand(t.v2);
+					tris.push_back(t);
+				}
+			}
+			out.bvh.Build(std::move(tris));
+			return out;
+		}
+
+		// a_helmetBVH is the helmet after CutSunkenMetal, a_wholeBVH before it.
+		BrokenShellEdge FindBrokenShellEdge(
+			const HelmetBVH&    a_helmetBVH,
+			const HelmetBVH&    a_wholeBVH,
+			const RE::NiPoint3& a_origin,
+			const AABB&         a_helmetAABB,
+			bool                a_lostOneSide)
+		{
+			using Cell = HelmetCoverGrid::Cell;
+			constexpr std::size_t kBins = HelmetCoverGrid::kBins;
+
+			BrokenShellEdge edge;
+			const auto      grid = SampleHelmetCoverGrid(a_helmetBVH, a_origin, a_helmetAABB, HelmetCoverGrid::kCrownRows);
+			const auto      whole = SampleHelmetCoverGrid(a_wholeBVH, a_origin, a_helmetAABB, HelmetCoverGrid::kCrownRows);
+
+			// The opening the lost half left: open cells connected to the bare part of the crown. Eye slots and other holes
+			// in the half that is still there are not part of it.
+			constexpr std::size_t    kFirstCrownRow = 8;  // 20 degrees
+			std::vector<bool>        lost(grid.cells.size(), false);
+			std::vector<std::size_t> pending;
+			const auto               visit = [&](std::size_t a_cell) {
+                if (grid.cells[a_cell] == Cell::kOpen && !lost[a_cell]) {
+                    lost[a_cell] = true;
+                    pending.push_back(a_cell);
+                }
+			};
+			if (a_lostOneSide) {
+				for (std::size_t i = grid.Index(grid.SphereBaseRow() + kFirstCrownRow, 0); i < grid.cells.size(); ++i) {
+					visit(i);
+				}
+			}
+			while (!pending.empty()) {
+				const std::size_t cell = pending.back();
+				const std::size_t row = cell / kBins;
+				const std::size_t bin = cell % kBins;
+				pending.pop_back();
+				visit(grid.Index(row, (bin + 1) % kBins));
+				visit(grid.Index(row, (bin + kBins - 1) % kBins));
+				if (row > 0) {
+					visit(cell - kBins);
+				}
+				if (row + 1 < grid.rows) {
+					visit(cell + kBins);
+				}
+			}
+
+			const auto isSunken = [&](std::size_t a_cell) {
+				return grid.cells[a_cell] == Cell::kOpen && whole.cells[a_cell] != Cell::kOpen;
+			};
+			for (std::size_t r = 0; r < grid.rows; ++r) {
+				for (std::size_t b = 0; b < kBins; ++b) {
+					const std::size_t cell = grid.Index(r, b);
+					if (grid.cells[cell] == Cell::kOpen) {
+						continue;
+					}
+					const std::size_t next = grid.Index(r, (b + 1) % kBins);
+					const std::size_t previous = grid.Index(r, (b + kBins - 1) % kBins);
+					const bool        hasAbove = r + 1 < grid.rows;
+					RE::NiPoint3      rayOrig;
+					RE::NiPoint3      dir;
+					grid.CellRay(r, b, a_origin, rayOrig, dir);
+					const float        t = grid.t[cell];
+					const RE::NiPoint3 pos = rayOrig + dir * t;
+					const bool atHole = isSunken(next) || isSunken(previous) || (hasAbove && isSunken(cell + kBins)) || (r > 0 && isSunken(cell - kBins));
+					// Shell with nothing below it only is an ordinary rim, which the rim feather handles, and farther from
+					// the middle it is the edge of the face opening, as on a whole helmet.
+					const bool atBreak = std::abs(pos.x) < kBreakHalfWidth && (lost[next] || lost[previous] || (hasAbove && lost[cell + kBins]));
+					if (atHole || atBreak) {
+						edge.samples.push_back({ pos, t });
+					}
+				}
+			}
+			return edge;
+		}
+
+		constexpr float       kOpeningRise = 0.25f;          // hair in an opening rises by this times the square of the distance to the edge
+		constexpr float       kOpeningMetalGap = 0.08f;      // it stays this far inside the metal's surface ...
+		constexpr float       kOpeningFaceGap = 0.15f;       // ... but at least this far over the face, where that is as far out
+		constexpr float       kOrnamentGap = 1.5f;           // metal this much farther out than the wall around it is an ornament
+		constexpr std::size_t kOrnamentWallReach = 4;        // cells around one that tell how far out the wall is
+		constexpr std::size_t kOrnamentReach = 6;            // cells an opening goes on behind an ornament
+		constexpr float       kFaceBridge = 3.5f;            // hair spans hollows of the face up to this high: the eye sockets ...
+		constexpr float       kEyeBulge = 0.3f;              // ... whose eyes, not part of the head mesh, stand out up to this much
+
+		// Where hair leaves the metal at an opening of a helmet: the face opening, eye holes, the edge of a cap over the brow
+		// and temples, or the gap between two strips at the back. Hair under the metal is pressed in, so hair of its own height
+		// right beside it would come out in a block. Along this edge it is level with the hair under the metal, and it rises
+		// away from it, slowly at first, lying over the face. The lower rim is left to the rim feather, and ear openings to
+		// CloseEarOpenings.
+		struct OpeningEdge
+		{
+			std::vector<BrokenShellEdge::Sample> samples;
+			float                                nearest{ 0.0f };  // the smallest t of the samples
+			std::vector<float>                   faceT;            // per cell of the cover grid, how far out the face is
+			std::vector<std::uint8_t>            enclosed;         // per cell, 1 in an eye hole or the like; empty without any
+
+			// How far along the push ray through a_vHead hair at a_dist may stay.
+			[[nodiscard]] float Ease(
+				const HelmetCoverGrid& a_grid,
+				const RE::NiPoint3&    a_vHead,
+				const RE::NiPoint3&    a_origin,
+				const RE::NiPoint3&    a_rayOrigin,
+				const RE::NiPoint3&    a_dir,
+				float                  a_dist,
+				float                  a_margin) const noexcept
+			{
+				if (samples.empty() || a_dist <= nearest - a_margin - kBrokenEdgeLayer) {
+					return a_dist;
+				}
+				float metal = (std::numeric_limits<float>::max)();  // the metal's surface, continued into the opening
+				for (const auto& s : samples) {
+					metal = (std::min)(metal, s.t + kOpeningRise * (a_rayOrigin + a_dir * s.t - s.pos).SqrLength());
+				}
+				if (a_dist <= metal - a_margin - kBrokenEdgeLayer) {
+					return a_dist;
+				}
+				const float face = (std::max)(a_grid.Interpolate(faceT, a_vHead, a_origin), kMinRadius);
+				const float inside = (std::min)((std::max)(metal - a_margin, face + kOpeningFaceGap + kBrokenEdgeHeadRoom), metal - kOpeningMetalGap);
+				const float limit = (std::max)(inside, face + kOpeningFaceGap);
+				const float from = (std::max)(limit - kBrokenEdgeLayer, face + 0.3f * kOpeningFaceGap);
+				return PressBelow(a_dist, from, limit);
+			}
+		};
+
+		// a_grid: the cover grid the hair is fitted with, sampled with the sphere rows, after CloseEarOpenings. a_whole: the
+		// same for the helmet as it is worn. They differ for a broken helmet, whose holes FindBrokenShellEdge handles.
+		OpeningEdge FindOpeningEdge(
+			const HelmetCoverGrid& a_grid,
+			const HelmetCoverGrid& a_whole,
+			const HelmetBVH&       a_headBVH,
+			const RE::NiPoint3&    a_origin,
+			bool                   a_lostOneSide)
+		{
+			using Cell = HelmetCoverGrid::Cell;
+			constexpr std::size_t kBins = HelmetCoverGrid::kBins;
+
+			OpeningEdge edge;
+			if (a_grid.rows <= a_grid.cylinderRows || a_whole.cells.size() != a_grid.cells.size()) {
+				return edge;
+			}
+			const std::size_t cellCount = a_grid.cells.size();
+			const auto        forNeighbours = [&](std::size_t a_cell, auto&& a_fn) {
+				const std::size_t r = a_cell / kBins;
+				const std::size_t b = a_cell % kBins;
+				a_fn(a_grid.Index(r, (b + 1) % kBins));
+				a_fn(a_grid.Index(r, (b + kBins - 1) % kBins));
+				if (r > 0) {
+					a_fn(a_cell - kBins);
+				}
+				if (r + 1 < a_grid.rows) {
+					a_fn(a_cell + kBins);
+				}
+			};
+
+			std::vector<std::uint8_t> open(cellCount, 0);
+			std::vector<std::size_t>  reached;
+			for (std::size_t i = 0; i < cellCount; ++i) {
+				if (a_whole.cells[i] == Cell::kOpen && a_grid.cells[i] != Cell::kClosedOpening) {
+					open[i] = 1;
+					reached.push_back(i);
+				}
+			}
+			// An opening goes on behind a horn or another ornament beside it: that metal does not hold the hair in.
+			const auto isOrnament = [&](std::size_t a_cell) {
+				const std::size_t r = a_cell / kBins;
+				const std::size_t b = a_cell % kBins;
+				float             wall = 64.0f;
+				for (std::size_t i = r - (std::min)(r, kOrnamentWallReach); i <= (std::min)(r + kOrnamentWallReach, a_grid.rows - 1); ++i) {
+					for (std::size_t j = 0; j <= 2 * kOrnamentWallReach; ++j) {
+						const std::size_t nearby = a_grid.Index(i, (b + kBins - kOrnamentWallReach + j) % kBins);
+						if (a_whole.cells[nearby] == Cell::kShell) {
+							wall = (std::min)(wall, a_whole.t[nearby]);
+						}
+					}
+				}
+				return a_whole.t[a_cell] > wall + kOrnamentGap;
+			};
+			for (std::size_t step = 0, i = 0; step < kOrnamentReach; ++step) {
+				for (const std::size_t end = reached.size(); i < end; ++i) {
+					forNeighbours(reached[i], [&](std::size_t a_next) {
+						if (!open[a_next] && a_whole.cells[a_next] == Cell::kShell && a_grid.cells[a_next] != Cell::kClosedOpening && isOrnament(a_next)) {
+							open[a_next] = 1;
+							reached.push_back(a_next);
+						}
+					});
+				}
+			}
+
+			for (std::size_t cell = 0; cell < cellCount; ++cell) {
+				if (open[cell] || a_grid.cells[cell] != Cell::kShell) {
+					continue;
+				}
+				const std::size_t r = cell / kBins;
+				const std::size_t b = cell % kBins;
+				RE::NiPoint3      rayOrig;
+				RE::NiPoint3      dir;
+				a_grid.CellRay(r, b, a_origin, rayOrig, dir);
+				const bool aboveOrigin = r > a_grid.SphereBaseRow();
+				const RE::NiPoint3 pos = rayOrig + dir * a_grid.t[cell];
+				float              skinT = 0.0f;
+				if (!a_headBVH.Empty() && a_headBVH.IntersectFarthest(rayOrig, dir, kMinHitDist, 64.0f, skinT) && a_grid.t[cell] < skinT) {
+					continue;  // under the skin, such as the cloth of a hood inside the neck: it holds no hair in
+				}
+				if (a_lostOneSide && std::abs(pos.x) < kBreakHalfWidth) {
+					continue;  // the break itself
+				}
+				const bool atSide = open[a_grid.Index(r, (b + 1) % kBins)] || open[a_grid.Index(r, (b + kBins - 1) % kBins)];
+				const bool overOpening = aboveOrigin && open[cell - kBins];
+				const bool underOpening = r + 1 < a_grid.rows && open[cell + kBins];
+				if (atSide || overOpening || underOpening) {
+					edge.nearest = edge.samples.empty() ? a_grid.t[cell] : (std::min)(edge.nearest, a_grid.t[cell]);
+					edge.samples.push_back({ pos, a_grid.t[cell] });
+				}
+			}
+			if (edge.samples.empty()) {
+				return edge;
+			}
+
+			// Openings with metal all around, such as eye holes.
+			std::vector<std::uint8_t> seen(cellCount, 0);
+			for (std::size_t start = 0; start < cellCount; ++start) {
+				if (seen[start] || !open[start]) {
+					continue;
+				}
+				seen[start] = 1;
+				reached.assign(1, start);
+				bool enclosed = true;
+				for (std::size_t i = 0; i < reached.size(); ++i) {
+					enclosed = enclosed && reached[i] >= kBins && reached[i] + kBins < cellCount;
+					forNeighbours(reached[i], [&](std::size_t a_next) {
+						if (!seen[a_next] && open[a_next]) {
+							seen[a_next] = 1;
+							reached.push_back(a_next);
+						}
+					});
+				}
+				if (enclosed) {
+					edge.enclosed.resize(cellCount, 0);
+					for (const std::size_t cell : reached) {
+						edge.enclosed[cell] = 1;
+					}
+				}
+			}
+
+			// The face as hair lies over it: from brow to cheek, not into the eye sockets.
+			edge.faceT.assign(cellCount, 0.0f);
+			std::vector<float> rho(a_grid.rows);
+			std::vector<float> z(a_grid.rows);
+			for (std::size_t b = 0; b < kBins; ++b) {
+				RE::NiPoint3 rayOrig;
+				RE::NiPoint3 dir;
+				for (std::size_t r = 0; r < a_grid.rows; ++r) {
+					a_grid.CellRay(r, b, a_origin, rayOrig, dir);
+					float tHead = 0.0f;
+					if (!a_headBVH.Empty() && a_headBVH.IntersectFarthest(rayOrig, dir, kMinHitDist, 64.0f, tHead)) {
+						edge.faceT[a_grid.Index(r, b)] = tHead;
+					}
+					rho[r] = tHead * std::sqrt(dir.x * dir.x + dir.y * dir.y);
+					z[r] = rayOrig.z + tHead * dir.z;
+				}
+				for (std::size_t r = 0; r < a_grid.rows; ++r) {
+					a_grid.CellRay(r, b, a_origin, rayOrig, dir);
+					const float across = std::sqrt(dir.x * dir.x + dir.y * dir.y);
+					float&      face = edge.faceT[a_grid.Index(r, b)];
+					const float skin = face;
+					for (std::size_t low = r; low-- > 0;) {
+						if (rho[low] <= 0.0f) {
+							continue;
+						}
+						if (z[r] - z[low] > kFaceBridge) {
+							break;
+						}
+						for (std::size_t high = r + 1; high < a_grid.rows && z[high] - z[low] <= kFaceBridge; ++high) {
+							if (rho[high] <= 0.0f || z[high] <= z[low]) {
+								continue;
+							}
+							const float dz = z[high] - z[low];
+							const float dRho = rho[high] - rho[low];
+							const float facing = across * dz - dir.z * dRho;
+							if (facing > 1e-3f) {
+								face = (std::max)(face, (rho[low] * dz - (z[low] - rayOrig.z) * dRho) / facing);
+							}
+						}
+					}
+					face += (std::min)(0.6f * (face - skin), kEyeBulge);
+				}
+			}
+			return edge;
+		}
+
 		struct VertexPushResult
 		{
 			RE::NiPoint3 newHeadPos;
@@ -1947,7 +2614,10 @@ namespace DynamicHelmetHair::HairSolver
 			const HelmetBVH&           a_helmetBVH,
 			const HelmetBVH&           a_headBVH,
 			const AzimuthalRimProfile& a_rimProfile,
+			const BrokenShellEdge&     a_brokenEdge,
 			const HelmetCoverGrid*     a_closedOpenings,
+			const HelmetCoverGrid&     a_grid,
+			const OpeningEdge&         a_openingEdge,
 			float                      a_activeMargin,
 			float                      a_rimFeatherHeight,
 			float                      a_rimSlopeFactor)
@@ -1985,12 +2655,39 @@ namespace DynamicHelmetHair::HairSolver
 					float      tHeadMax = 0.0f;
 					const bool hasHeadHit = !a_headBVH.Empty() &&
 					                        a_headBVH.IntersectFarthest(rayOrigin, dir, kMinHitDist, 64.0f, tHeadMax);
-					if (hasHeadHit && distV >= tHeadMax && hitT > tHeadMax + 0.08f) {
+					if (hasHeadHit && distV >= tHeadMax && hitT > tHeadMax + kUnderSkin) {
 						const float safeFloor = (std::min)(tHeadMax + 0.05f, hitT - 0.08f);
 						const float clampedFloor = (std::min)(safeFloor, distV);
 						if (targetDist < clampedFloor) {
 							targetDist = clampedFloor;
 							res.skullClamped = true;
+						}
+					} else if (float outerT = 0.0f; hasHeadHit && distV >= tHeadMax && !hitOpening && hitT <= tHeadMax + kUnderSkin &&
+					           (IsLiningUnderSkin(a_helmetBVH, rayOrigin, dir, tHeadMax, a_rimProfile.hood, outerT) ||
+					               (a_rimProfile.hood && a_vHead.z < a_origin.z && IsSkinOutside(a_helmetBVH, rayOrigin, dir, tHeadMax)))) {
+						// Hair lies on the skin here, under the outer layer. In the face opening of a hood it also does where a mask
+						// sinks into the cheeks with nothing over it; higher up, or on a helmet, that would put hair outside.
+						const float room = outerT > tHeadMax ? 0.5f * (outerT - tHeadMax) : 64.0f;
+						const float over = PressBelow(distV, tHeadMax + 0.05f, tHeadMax + (std::min)(room, 0.05f + kBrokenEdgeHeadRoom));
+						if (over > targetDist) {
+							targetDist = (std::min)(over, distV);
+							res.skullClamped = true;
+						}
+					} else if (hasHeadHit && distV >= tHeadMax && !hitOpening && !a_brokenEdge.samples.empty()) {
+						// The metal is dented into the head here. Next to the broken edge, hair following it down would leave
+						// a strip of bare skin, so it stays over the skin at the edge and goes under the metal from there.
+						const float away = a_brokenEdge.Distance(rayOrigin + dir * hitT) / kBrokenEdgeLap;
+						if (away < 1.0f) {
+							const float over = PressBelow(distV, tHeadMax + 0.05f, tHeadMax + 0.05f + kBrokenEdgeHeadRoom);
+							targetDist += (1.0f - away * away) * ((std::max)(over, targetDist) - targetDist);
+						}
+					}
+
+					if (!hitOpening) {
+						// Beside an opening the metal hit can be a horn far outside it.
+						const float eased = a_openingEdge.Ease(a_grid, a_vHead, a_origin, rayOrigin, dir, distV, a_activeMargin);
+						if (eased < targetDist - 0.5f * kOrnamentGap) {
+							targetDist = eased;
 						}
 					}
 
@@ -2051,6 +2748,33 @@ namespace DynamicHelmetHair::HairSolver
 							}
 						}
 					}
+				}
+			}
+
+			// In an opening, wherever the rim feather has not already pressed the hair lower.
+			const float eased = a_openingEdge.Ease(a_grid, a_vHead, a_origin, rayOrigin, dir, distV, a_activeMargin);
+			if (const float pushDist = distV - eased; pushDist > 1e-4f && pushDist > res.pushDist) {
+				res.newHeadPos = rayOrigin + dir * eased;
+				res.pushDist = pushDist;
+				res.pushed = true;
+				res.feathered = true;
+			}
+
+			// The same beside the edge of a broken helmet.
+			if (!a_brokenEdge.samples.empty()) {
+				float      tHeadMax = 0.0f;
+				const bool overHead = !a_headBVH.Empty() &&
+				                      a_headBVH.IntersectFarthest(rayOrigin, dir, kMinHitDist, 64.0f, tHeadMax) && distV >= tHeadMax;
+				const float floor = overHead ? tHeadMax + 0.05f : kMinRadius;
+				const float limit = (std::max)(a_brokenEdge.Limit(rayOrigin, dir, a_activeMargin), floor + kBrokenEdgeHeadRoom);
+				const float from = (std::max)(limit - kBrokenEdgeLayer, floor);
+				const float newDist = PressBelow(distV, from, limit);
+				const float pushDist = distV - newDist;
+				if (pushDist > 1e-4f && pushDist > res.pushDist) {
+					res.newHeadPos = rayOrigin + dir * newDist;
+					res.pushDist = pushDist;
+					res.pushed = true;
+					res.feathered = true;
 				}
 			}
 
@@ -2871,6 +3595,7 @@ namespace DynamicHelmetHair::HairSolver
 
 		// Fitted (pushed) rest-pose positions in head-bone space, per hair geometry, indexed like its vertex buffer.
 		using FittedHairPositions = std::unordered_map<const RE::BSGeometry*, std::vector<RE::NiPoint3>>;
+		using PinnedVertices = std::unordered_map<const RE::BSGeometry*, std::vector<std::uint32_t>>;
 
 		struct HairTrimParams
 		{
@@ -2880,6 +3605,12 @@ namespace DynamicHelmetHair::HairSolver
 			// Hide hair triangles that still reach outside the shell after the push (any hair), so none shows through.
 			bool                       hideOutsideShell{ false };
 			const FittedHairPositions* fittedHeadPos{ nullptr };
+			const HelmetBVH*           headBVH{ nullptr };     // set with hideOutsideShell
+			const BrokenShellEdge*     brokenEdge{ nullptr };  // set with hideOutsideShell
+			// Vertices the fit had to leave unpushed (see HairBaseTracking.h): their triangles would stretch out through
+			// the headgear, so they are hidden. Any mode; needs no helmetBVH.
+			const PinnedVertices* pinned{ nullptr };
+			bool                       keepHairInOpenings{ false };  // see FindTrianglesOutsideShell
 			// Hide all SMP hair under the shell, except within coveredCullDepth of uncovered hair.
 			bool  cullDeepCoveredSmp{ false };
 			float coveredCullDepth{ 0.0f };
@@ -2891,8 +3622,15 @@ namespace DynamicHelmetHair::HairSolver
 		constexpr float kOutsideShellTolerance = 0.02f;
 
 		// True when the helmet shell lies between the skull axis and a_p on the ray EvaluateVertexPush casts through
-		// it: a_p is outside the helmet, where it shows through the shell. Closed ear openings do not count.
-		bool IsOutsideHelmetShell(const RE::NiPoint3& a_p, const RE::NiPoint3& a_origin, const HelmetBVH& a_helmetBVH) noexcept
+		// it: a_p is outside the helmet, where it shows through the shell. Closed ear openings do not count, nor does shell
+		// close to the edge of a broken helmet (a_brokenEdge): hair laps over it there, and hiding it bares the scalp.
+		// Nor does a lining under the skin, when a_p is still under the layer over it.
+		bool IsOutsideHelmetShell(
+			const RE::NiPoint3&    a_p,
+			const RE::NiPoint3&    a_origin,
+			const HelmetBVH&       a_helmetBVH,
+			const HelmetBVH&       a_headBVH,
+			const BrokenShellEdge& a_brokenEdge) noexcept
 		{
 			const RE::NiPoint3 rayOrigin(a_origin.x, a_origin.y, (std::min)(a_origin.z, a_p.z));
 			const RE::NiPoint3 vec = a_p - rayOrigin;
@@ -2900,8 +3638,22 @@ namespace DynamicHelmetHair::HairSolver
 			if (dist < kMinRayDist || dist - kOutsideShellTolerance <= kMinHitDist) {
 				return false;
 			}
-			float hitT = 0.0f;
-			return a_helmetBVH.IntersectClosest(rayOrigin, vec / dist, kMinHitDist, dist - kOutsideShellTolerance, hitT);
+			const RE::NiPoint3 dir = vec / dist;
+			float              hitT = 0.0f;
+			if (!a_helmetBVH.IntersectClosest(rayOrigin, dir, kMinHitDist, dist - kOutsideShellTolerance, hitT)) {
+				return false;
+			}
+			float skinT = 0.0f;
+			float outerT = 0.0f;
+			if (a_helmetBVH.IntersectClosest(rayOrigin, dir, dist - kOutsideShellTolerance, 64.0f, outerT) &&  // else nothing is over a_p
+				!a_headBVH.Empty() && a_headBVH.IntersectFarthest(rayOrigin, dir, kMinHitDist, 64.0f, skinT) && hitT <= skinT + kUnderSkin &&
+				IsLiningUnderSkin(a_helmetBVH, rayOrigin, dir, skinT, false, outerT)) {
+				if (outerT >= dist - kOutsideShellTolerance) {
+					return false;
+				}
+				hitT = outerT;
+			}
+			return (a_brokenEdge.samples.empty() || a_brokenEdge.Distance(rayOrigin + dir * hitT) >= kBrokenEdgeLap);
 		}
 
 		// Runs a_fn(begin, end) over [0, a_count) on up to 6 threads (one when a_count is small). a_fn must only read
@@ -2935,28 +3687,81 @@ namespace DynamicHelmetHair::HairSolver
 			const std::vector<RE::NiPoint3>& a_fitted,
 			const std::vector<bool>&         a_valid,
 			const RE::NiPoint3&              a_origin,
-			const HelmetBVH&                 a_helmetBVH)
+			const HelmetBVH&                 a_helmetBVH,
+			const HelmetBVH&                 a_headBVH,
+			const BrokenShellEdge&           a_brokenEdge)
 		{
 			const std::size_t         vertCount = (std::min)(a_fitted.size(), a_valid.size());
 			std::vector<std::uint8_t> vertOutside(vertCount, 0);
 			ParallelForRanges(vertCount, 1024, [&](std::size_t a_begin, std::size_t a_end) {
 				for (std::size_t v = a_begin; v < a_end; ++v) {
-					vertOutside[v] = a_valid[v] && IsOutsideHelmetShell(a_fitted[v], a_origin, a_helmetBVH) ? 1 : 0;
+					vertOutside[v] = a_valid[v] && IsOutsideHelmetShell(a_fitted[v], a_origin, a_helmetBVH, a_headBVH, a_brokenEdge) ? 1 : 0;
 				}
 			});
 			return vertOutside;
 		}
 
+		enum class ShellSide : std::uint8_t
+		{
+			kOpen,    // no metal on the ray through the point: it shows in an opening of the helmet
+			kUnder,   // under the metal
+			kThrough  // sticks out through the metal
+		};
+
+		// True when a_p shows in an opening: no metal lies on the ray through it, inside it or close outside it.
+		bool IsInOpening(const RE::NiPoint3& a_p, const RE::NiPoint3& a_origin, const HelmetBVH& a_helmetBVH) noexcept
+		{
+			const RE::NiPoint3 rayOrigin(a_origin.x, a_origin.y, (std::min)(a_origin.z, a_p.z));
+			const RE::NiPoint3 vec = a_p - rayOrigin;
+			const float        dist = vec.Length();
+			float              hitT = 0.0f;
+			return dist >= kMinRayDist && !a_helmetBVH.IntersectClosest(rayOrigin, vec / dist, kMinHitDist, dist + kOuterMetalReach, hitT);
+		}
+
+		// For a triangle at the edge of an opening, such as an eye slot: true when more of it sticks out through the metal
+		// than shows in the opening. Hiding it then removes more of what is wrong than of what should be seen. Always
+		// true for a triangle that shows in no opening and sticks out anywhere: hiding it costs nothing. a_sideOf gives the
+		// ShellSide of a point.
+		template <class Fn>
+		bool IsMostlyThrough(const RE::NiPoint3& a_p0, const RE::NiPoint3& a_p1, const RE::NiPoint3& a_p2, Fn&& a_sideOf)
+		{
+			// Most triangles lie well inside an opening or well under the metal: a few points tell.
+			const RE::NiPoint3 few[] = { a_p0, a_p1, a_p2, (a_p0 + a_p1) * 0.5f, (a_p1 + a_p2) * 0.5f, (a_p2 + a_p0) * 0.5f, (a_p0 + a_p1 + a_p2) / 3.0f };
+			const auto         first = a_sideOf(few[0]);
+			if ((first == ShellSide::kOpen || first == ShellSide::kUnder) &&
+				std::all_of(std::begin(few) + 1, std::end(few), [&](const RE::NiPoint3& a_p) { return a_sideOf(a_p) == first; })) {
+				return false;
+			}
+
+			constexpr int kSteps = 8;
+			int           open = 0;
+			int           through = 0;
+			for (int i = 0; i <= kSteps; ++i) {
+				for (int j = 0; i + j <= kSteps; ++j) {
+					const float u = static_cast<float>(i) / kSteps;
+					const float v = static_cast<float>(j) / kSteps;
+					const auto  side = a_sideOf(a_p0 * (1.0f - u - v) + a_p1 * u + a_p2 * v);
+					open += side == ShellSide::kOpen;
+					through += side == ShellSide::kThrough;
+				}
+			}
+			return through > open;
+		}
+
 		// Per triangle of a_indices (shape-global, 3 per triangle), 1 when the fitted hair reaches outside the helmet
 		// shell: at a corner (a_vertOutside), an edge midpoint or the centre. Triangles touching an unreadable vertex
-		// are left drawn.
+		// are left drawn. With a_keepInOpenings, so are those that show in an opening more than they stick out: a dent
+		// beside the opening would bare the skin there.
 		std::vector<std::uint8_t> FindTrianglesOutsideShell(
 			const std::vector<std::uint16_t>& a_indices,
 			const std::vector<RE::NiPoint3>&  a_fitted,
 			const std::vector<bool>&          a_valid,
 			const std::vector<std::uint8_t>&  a_vertOutside,
 			const RE::NiPoint3&               a_origin,
-			const HelmetBVH&                  a_helmetBVH)
+			const HelmetBVH&                  a_helmetBVH,
+			const HelmetBVH&                  a_headBVH,
+			const BrokenShellEdge&            a_brokenEdge,
+			bool                              a_keepInOpenings)
 		{
 			const std::size_t triCount = a_indices.size() / 3;
 			const std::size_t vertCount = (std::min)({ a_fitted.size(), a_valid.size(), a_vertOutside.size() });
@@ -2972,28 +3777,28 @@ namespace DynamicHelmetHair::HairSolver
 					    (i0 == i1 && i1 == i2)) {
 						continue;
 					}
-					if (vertOutside[i0] || vertOutside[i1] || vertOutside[i2]) {
-						triOutside[t] = 1;
-						continue;
-					}
 					const RE::NiPoint3& p0 = a_fitted[i0];
 					const RE::NiPoint3& p1 = a_fitted[i1];
 					const RE::NiPoint3& p2 = a_fitted[i2];
-					const RE::NiPoint3  samples[4] = {
-                        (p0 + p1) * 0.5f,
-                        (p1 + p2) * 0.5f,
-                        (p2 + p0) * 0.5f,
-                        (p0 + p1 + p2) / 3.0f
+					const auto          isOutside = [&](const RE::NiPoint3& a_p) {
+                        return IsOutsideHelmetShell(a_p, a_origin, a_helmetBVH, a_headBVH, a_brokenEdge);
 					};
-					for (const auto& s : samples) {
-						if (IsOutsideHelmetShell(s, a_origin, a_helmetBVH)) {
-							triOutside[t] = 1;
-							break;
-						}
+					if (!(vertOutside[i0] || vertOutside[i1] || vertOutside[i2] || isOutside((p0 + p1) * 0.5f) || isOutside((p1 + p2) * 0.5f) ||
+							isOutside((p2 + p0) * 0.5f) || isOutside((p0 + p1 + p2) / 3.0f))) {
+						continue;
 					}
+					triOutside[t] = !a_keepInOpenings || IsMostlyThrough(p0, p1, p2, [&](const RE::NiPoint3& a_p) {
+						return isOutside(a_p) ? ShellSide::kThrough : IsInOpening(a_p, a_origin, a_helmetBVH) ? ShellSide::kOpen : ShellSide::kUnder;
+					});
 				}
 			});
 			return triOutside;
+		}
+
+		bool IsArmorDestructionLoaded()
+		{
+			static const bool loaded = REX::W32::GetModuleHandleW(L"ProceduralArmorDestruction.dll") != nullptr;
+			return loaded;
 		}
 
 		enum class VertexCover : std::uint8_t
@@ -3005,8 +3810,8 @@ namespace DynamicHelmetHair::HairSolver
 
 		// Covered means the helmet shell lies on the ray EvaluateVertexPush casts for this vertex (from the skull axis
 		// through the vertex): the vertex is under the helmet, or outside it where the solver pushes it under.
-		// With a_closedOpenings, a ray leaving through a closed ear opening counts as covered too; the SMP lock passes
-		// it so hair in an ear slot cannot swing out, the cull does not, since that hair is still seen through the slot.
+		// With a_closedOpenings, a ray leaving through a closed ear opening or an eye hole counts as covered too; the SMP lock
+		// passes it so hair there cannot swing out, the cull does not, since that hair is still seen through the opening.
 		VertexCover ClassifyHeadgearCover(
 			const RE::NiPoint3&    a_vHead,
 			const RE::NiPoint3&    a_origin,
@@ -3023,7 +3828,8 @@ namespace DynamicHelmetHair::HairSolver
 			if (a_helmetBVH.IntersectClosest(rayOrigin, vec / distV, kMinHitDist, 64.0f, hitT)) {
 				return VertexCover::kCovered;
 			}
-			return a_closedOpenings && a_closedOpenings->LookupClosedOpening(a_vHead, a_origin, hitT)
+			return a_closedOpenings &&
+			               (a_closedOpenings->LookupClosedOpening(a_vHead, a_origin, hitT) || a_closedOpenings->IsSet(a_closedOpenings->enclosed, a_vHead, a_origin))
 			           ? VertexCover::kCovered
 			           : VertexCover::kOpen;
 		}
@@ -3291,6 +4097,8 @@ namespace DynamicHelmetHair::HairSolver
 			CircletProfile      circletProfile;
 			HelmetCoverGrid     coverGrid;
 			AzimuthalRimProfile rimProfile;
+			BrokenShellEdge     brokenEdge;
+			OpeningEdge         openingEdge;
 		};
 
 		struct DynamicPushResult
@@ -3339,6 +4147,7 @@ namespace DynamicHelmetHair::HairSolver
 		// arrays are limited by size as well, for very dense hair.
 		constexpr std::size_t kMiB = 1024 * 1024;
 
+		FitMemo<CutShell>                  g_cutShellMemo(16);
 		FitMemo<SceneFitResult>            g_sceneFitMemo(16);
 		FitMemo<DynamicPushResult>         g_dynamicPushMemo(96, 32 * kMiB);
 		FitMemo<StaticPushResult>          g_staticPushMemo(64, 64 * kMiB);
@@ -3354,6 +4163,7 @@ namespace DynamicHelmetHair::HairSolver
 			g_smpLockMemo.Clear();
 			g_coverCullMemo.Clear();
 			g_triOutsideMemo.Clear();
+			g_cutShellMemo.Clear();
 			g_helmetBVHMemo.Clear();
 			g_headBVHMemo.Clear();
 		}
@@ -3624,7 +4434,8 @@ namespace DynamicHelmetHair::HairSolver
 		{
 			const bool  coveredMode = a_params.mode == HairTrimMode::kOpenHelmet;
 			const char* tag = coveredMode ? "[HairSolver:CoverCull]" : "[HairSolver:HoodTrim]";
-			if (coveredMode && (!a_params.helmetBVH || a_params.helmetBVH->Empty())) {
+			const bool  hasPinned = a_params.pinned && !a_params.pinned->empty();
+			if (coveredMode && !hasPinned && (!a_params.helmetBVH || a_params.helmetBVH->Empty())) {
 				return true;
 			}
 
@@ -3674,8 +4485,14 @@ namespace DynamicHelmetHair::HairSolver
 				// The deep-cover cull is for SMP hair only: it moves relative to the head, while pushed non-SMP hair
 				// stays put under the helmet. Hair reaching outside the shell is hidden whatever kind it is.
 				const bool deepCull = coveredMode && a_params.cullDeepCoveredSmp && HasSmpPhysicsBones(geom);
-				const bool outsideCull = coveredMode && a_params.hideOutsideShell && a_params.fittedHeadPos;
-				if (coveredMode && !deepCull && !outsideCull) {
+				const bool outsideCull = coveredMode && a_params.hideOutsideShell && a_params.fittedHeadPos && a_params.headBVH && a_params.brokenEdge;
+				const std::vector<std::uint32_t>* pinned = nullptr;
+				if (hasPinned) {
+					if (const auto it = a_params.pinned->find(geom); it != a_params.pinned->end()) {
+						pinned = &it->second;
+					}
+				}
+				if (coveredMode && !deepCull && !outsideCull && !pinned) {
 					continue;
 				}
 
@@ -3811,7 +4628,7 @@ namespace DynamicHelmetHair::HairSolver
 						fitted = &it->second;
 					}
 				}
-				if (coveredMode && !deepCull && !fitted) {
+				if (coveredMode && !deepCull && !fitted && !pinned) {
 					continue;
 				}
 
@@ -3825,6 +4642,7 @@ namespace DynamicHelmetHair::HairSolver
 						.Value(std::uint32_t{ 0x43554C4Cu })
 						.Value(deepCull)
 						.Value(fitted != nullptr)
+						.Value(a_params.keepHairInOpenings)
 						.Vector(headPos)
 						.Bools(validPos);
 					if (fitted) {
@@ -3840,7 +4658,7 @@ namespace DynamicHelmetHair::HairSolver
 					CoverCullResult computed;
 					computed.hidden.assign(headPos.size(), false);
 					if (fitted) {
-						computed.vertOutside = FindVerticesOutsideShell(*fitted, validPos, origin, *a_params.helmetBVH);
+						computed.vertOutside = FindVerticesOutsideShell(*fitted, validPos, origin, *a_params.helmetBVH, *a_params.headBVH, *a_params.brokenEdge);
 					}
 					if (deepCull) {
 						std::vector<VertexCover> cover(headPos.size(), VertexCover::kUnknown);
@@ -3944,7 +4762,7 @@ namespace DynamicHelmetHair::HairSolver
 							}
 						}
 						if (!triOutsidePtr) {
-							auto computed = FindTrianglesOutsideShell(newIndices, *fitted, validPos, vertOutside, origin, *a_params.helmetBVH);
+							auto computed = FindTrianglesOutsideShell(newIndices, *fitted, validPos, vertOutside, origin, *a_params.helmetBVH, *a_params.headBVH, *a_params.brokenEdge, a_params.keepHairInOpenings);
 							triOutsidePtr = useCache ? g_triOutsideMemo.Insert(triKey, std::move(computed)) :
 							                           std::make_shared<const std::vector<std::uint8_t>>(std::move(computed));
 						}
@@ -3965,7 +4783,10 @@ namespace DynamicHelmetHair::HairSolver
 						if (outside) {
 							++outsideTris;
 						}
-						if (coveredMode ? (outside || (h0 && h1 && h2)) : (h0 || h1 || h2)) {
+						const bool touchesPinned = pinned && std::any_of(pinned->begin(), pinned->end(), [&](std::uint32_t a_v) {
+							return i0 == a_v || i1 == a_v || i2 == a_v;
+						});
+						if (touchesPinned || (coveredMode ? (outside || (h0 && h1 && h2)) : (h0 || h1 || h2))) {
 							newIndices[t * 3 + 0] = 0;
 							newIndices[t * 3 + 1] = 0;
 							newIndices[t * 3 + 2] = 0;
@@ -4091,6 +4912,59 @@ namespace DynamicHelmetHair::HairSolver
 			return complete;
 		}
 
+		// Hair Positioner moves the player's hair by rewriting the same buffers we fit (see HairBaseTracking.h).
+		bool IsHairPositionerLoaded()
+		{
+			static const bool loaded = REX::W32::GetModuleHandleW(L"HairPositioner.dll") != nullptr;
+			return loaded;
+		}
+
+		// Checks whether another mod rewrote the shape's buffer since our fit went in, and updates the backup when it
+		// moved the hair.
+		HairBase::BufferContents InspectDynamicBufferLocked(HairBackup& a_backup, RE::BSDynamicTriShape* a_shape)
+		{
+			const std::size_t count = a_backup.vertexCount;
+			if (!a_shape || count == 0 || a_backup.deformedVec4.size() != count || a_backup.originalPositions.size() != count) {
+				return HairBase::BufferContents::kOurFit;
+			}
+
+			std::vector<RE::NiPoint3> current(count);
+			auto&                     dynData = a_shape->GetDynamicTrishapeRuntimeData();
+			{
+				RE::BSSpinLockGuard locker(dynData.lock);
+				if (!dynData.dynamicData || dynData.dynamicData != a_backup.dynamicDataPtr ||
+				    a_shape->GetTrishapeRuntimeData().vertexCount != count || dynData.dataSize < count * 16u) {
+					return HairBase::BufferContents::kOurFit;
+				}
+				const auto* floats = static_cast<const float*>(dynData.dynamicData);
+				for (std::size_t i = 0; i < count; ++i) {
+					current[i] = RE::NiPoint3(floats[i * 4 + 0], floats[i * 4 + 1], floats[i * 4 + 2]);
+				}
+			}
+			std::vector<RE::NiPoint3> fitted(count);
+			for (std::size_t i = 0; i < count; ++i) {
+				fitted[i] = RE::NiPoint3(a_backup.deformedVec4[i][0], a_backup.deformedVec4[i][1], a_backup.deformedVec4[i][2]);
+			}
+
+			const bool tookFitBefore = a_backup.takenFit.Active();
+			const auto contents = HairBase::InspectBuffer(
+				current,
+				fitted,
+				a_backup.hadMorphBase,
+				a_backup.originalPositions,
+				a_backup.takenFit);
+			if (contents == HairBase::BufferContents::kNewOriginal) {
+				a_backup.originalChanged = true;
+				if (Settings::IsDebugLogging()) {
+					logs::info(
+						"  [HairSolver] '{}' was moved by another mod{} — fitting it again from there",
+						a_backup.shapeName,
+						a_backup.takenFit.Active() ? (tookFitBefore ? ", still starting from the fitted hair" : ", starting from the fitted hair") : "");
+				}
+			}
+			return contents;
+		}
+
 		HairBackup* EnsureBackupLocked(
 			ActorSolverState&      a_state,
 			RE::BSDynamicTriShape* a_shape,
@@ -4111,11 +4985,17 @@ namespace DynamicHelmetHair::HairSolver
 
 			auto it = a_state.dynamicBackups.find(a_shape);
 			if (it != a_state.dynamicBackups.end()) {
-				RE::BSSpinLockGuard locker(dynData.lock);
-				if (it->second.vertexCount == vertCount &&
-				    it->second.dynamicDataPtr == dynData.dynamicData &&
-				    it->second.shapeName == name) {
+				bool reusable = false;
+				{
+					RE::BSSpinLockGuard locker(dynData.lock);
+					reusable = it->second.vertexCount == vertCount &&
+					           it->second.dynamicDataPtr == dynData.dynamicData &&
+					           it->second.shapeName == name;
+				}
+				if (reusable) {
 					it->second.shapeRef.reset(a_shape);
+					// Another mod may have moved the hair since the last fit: solve from where it is now.
+					InspectDynamicBufferLocked(it->second, a_shape);
 					return std::addressof(it->second);
 				}
 			}
@@ -4124,6 +5004,7 @@ namespace DynamicHelmetHair::HairSolver
 			backup.shapeName = name;
 			backup.shapeRef.reset(a_shape);
 			backup.vertexCount = vertCount;
+			backup.hadMorphBase = FindFaceGenBasePositions(a_shape, vertCount) != nullptr;
 
 			bool captured = false;
 			{
@@ -4256,6 +5137,9 @@ namespace DynamicHelmetHair::HairSolver
 			g_origCharacterSet3D.address(),
 			onItemEquippedSlot,
 			g_origCharacterOnItemEquipped.address());
+		if (IsHairPositionerLoaded()) {
+			logs::info("[HairSolver] Hair Positioner found: fitting the player's hair from where it moves it");
+		}
 	}
 
 	bool HasActiveDeformation() noexcept
@@ -4379,6 +5263,7 @@ namespace DynamicHelmetHair::HairSolver
 		{
 			std::string   name;
 			std::uint32_t verts{ 0 };
+			bool          unmoved{ false };  // handed back without the other mod's move, for it to redo
 		};
 		std::vector<RestoreLog>                          restoredLogs;
 		std::vector<std::pair<std::string, std::size_t>> staticLogs;
@@ -4393,6 +5278,7 @@ namespace DynamicHelmetHair::HairSolver
 
 			auto& actorState = actorIt->second;
 			actorState.appliedFitInputs = 0;
+			actorState.solvedPartitions.clear();
 			RestoreActorStaticHairLocked(a_actorID, actorState, staticLogs);
 			RestoreActorIBsLocked(a_actorID, actorState, ibLogs);
 
@@ -4401,6 +5287,12 @@ namespace DynamicHelmetHair::HairSolver
 			// shapes would leave the hood-fitted positions in place when the same shape is reattached.
 			for (auto& [shapeKey, backup] : actorState.dynamicBackups) {
 				const bool wasModified = backup.isDeformed || backup.hasActiveDeformation;
+				if (wasModified && backup.shapeRef.get() == shapeKey) {
+					// First see what is in the buffer now: another mod may have moved the hair since the last check, and
+					// writing older positions over that would make it move them a second time.
+					InspectDynamicBufferLocked(backup, backup.shapeRef.get());
+				}
+				const auto& restoreTo = HairBase::PositionsToRestore(backup.originalPositions, backup.takenFit);
 				backup.hasActiveDeformation = false;
 				backup.deformedVec4.clear();
 
@@ -4412,7 +5304,7 @@ namespace DynamicHelmetHair::HairSolver
 				const auto vertCount = shape->GetTrishapeRuntimeData().vertexCount;
 				auto&      dynData = shape->GetDynamicTrishapeRuntimeData();
 
-				if (vertCount != backup.vertexCount || backup.originalPositions.size() < vertCount) {
+				if (vertCount != backup.vertexCount || restoreTo.size() < vertCount) {
 					continue;
 				}
 
@@ -4424,9 +5316,9 @@ namespace DynamicHelmetHair::HairSolver
 					    dynData.dataSize >= static_cast<std::uint32_t>(vertCount) * 16u) {
 						auto* floats = static_cast<float*>(dynData.dynamicData);
 						for (std::uint16_t i = 0; i < vertCount; ++i) {
-							floats[i * 4 + 0] = backup.originalPositions[i].x;
-							floats[i * 4 + 1] = backup.originalPositions[i].y;
-							floats[i * 4 + 2] = backup.originalPositions[i].z;
+							floats[i * 4 + 0] = restoreTo[i].x;
+							floats[i * 4 + 1] = restoreTo[i].y;
+							floats[i * 4 + 2] = restoreTo[i].z;
 							// Strictly preserve floats[i * 4 + 3] (w)
 						}
 						dynData.frameCount = 0;
@@ -4436,7 +5328,7 @@ namespace DynamicHelmetHair::HairSolver
 
 				if (restored) {
 					backup.isDeformed = false;
-					restoredLogs.push_back({ backup.shapeName, vertCount });
+					restoredLogs.push_back({ backup.shapeName, vertCount, backup.takenFit.Active() });
 				}
 			}
 
@@ -4449,9 +5341,10 @@ namespace DynamicHelmetHair::HairSolver
 		if (Settings::IsDebugLogging()) {
 			for (const auto& entry : restoredLogs) {
 				logs::info(
-					"  [HairSolver] Restored {} original vertices on '{}'",
+					"  [HairSolver] Restored {} original vertices on '{}'{}",
 					entry.verts,
-					entry.name);
+					entry.name,
+					entry.unmoved ? " (as they were before the hair-moving mod, which had taken the fitted hair as its starting point)" : "");
 			}
 			for (const auto& [name, partCount] : staticLogs) {
 				logs::info(
@@ -4634,12 +5527,14 @@ namespace DynamicHelmetHair::HairSolver
 
 		// The helmet or hood (a_headgear) is optional when a circlet is fitted: the circlet can be worn alone.
 		AABB helmetAABB;
-		auto helmetTris = a_headgear ? ExtractHelmetTrianglesInHeadSpace(a_actor, a_headgear, a_hasBodySlot, helmetAABB) : std::vector<Triangle>{};
+		bool helmetReshaped = false;
+		bool circletReshaped = false;
+		auto helmetTris = a_headgear ? ExtractHelmetTrianglesInHeadSpace(a_actor, a_headgear, a_hasBodySlot, helmetAABB, helmetReshaped) : std::vector<Triangle>{};
 		if (a_headgear && helmetTris.empty()) {
 			return SolveOutcome::kNoHelmetGeometry;
 		}
 		AABB circletAABB;
-		auto circletTris = circletMode != 0 ? ExtractHelmetTrianglesInHeadSpace(a_actor, a_circlet, false, circletAABB) : std::vector<Triangle>{};
+		auto circletTris = circletMode != 0 ? ExtractHelmetTrianglesInHeadSpace(a_actor, a_circlet, false, circletAABB, circletReshaped) : std::vector<Triangle>{};
 		const bool hasHelmet = !helmetTris.empty();
 		const bool hasCirclet = !circletTris.empty();
 		if (!hasHelmet && !hasCirclet) {
@@ -4665,7 +5560,7 @@ namespace DynamicHelmetHair::HairSolver
 		const bool  activeHoodMode = detectedAsHood && (hoodModeSetting == 1);
 		const float rimFeatherHeight = activeHoodMode ? 0.0f : Settings::GetRimFeatherHeight();
 		const float rimSlopeFactor = activeHoodMode ? 0.0f : Settings::GetRimSlopeFactor();
-		const bool  lockCoveredSmp = hasHelmet && !activeHoodMode && Settings::IsLockCoveredSmpHair();
+		const bool  lockCoveredSmp = hasHelmet && (activeHoodMode ? !Settings::IsHoodHairPhysics() : Settings::IsLockCoveredSmpHair());
 		const float smpLockBlendDist = Settings::GetSmpLockBlendDistance();
 		const bool  cullDeepCoveredSmp = hasHelmet && Settings::IsCullCoveredSmpHair();
 		const float coveredCullDepth = Settings::GetCoveredHairCullDepth();
@@ -4689,8 +5584,7 @@ namespace DynamicHelmetHair::HairSolver
 
 		static_assert(sizeof(Triangle) == 18 * sizeof(float), "Triangle is hashed as raw bytes and must have no padding");
 		const std::uint64_t helmetHash = FitHasher().Vector(helmetTris).Finish();
-		const auto          helmetBVH = FindOrBuildBVH(g_helmetBVHMemo, helmetHash, std::move(helmetTris), cacheStats);
-		const HelmetBVH&    bvh = *helmetBVH;
+		auto                helmetBVH = FindOrBuildBVH(g_helmetBVHMemo, helmetHash, std::move(helmetTris), cacheStats);
 
 		std::shared_ptr<const HelmetBVH> headBVHRef;
 		std::uint64_t                    headHash = 0;
@@ -4699,6 +5593,29 @@ namespace DynamicHelmetHair::HairSolver
 		const RE::NiPoint3               origin = BuildHeadContextInHeadSpace(
 			a_actor, a_faceNode, hasHelmet ? helmetAABB : circletAABB, headBVHRef, headHash, cacheStats, headTriCount, &headAABB);
 		const HelmetBVH& headBVH = *headBVHRef;
+
+		// A split or battered helmet is fitted without the metal under the skin (see CutSunkenMetal). When the helmet
+		// hides the head, there is no skin to cover that metal, and it shows. A helmet without added vertices is not damaged:
+		// some undamaged ones lie inside the skull just as far, and their hair has to stay under the metal.
+		const auto wholeHelmetBVH = helmetBVH;
+		const bool lostOneSide = hasHelmet && !activeHoodMode && !headBVH.Empty() && HasLostOneSide(*helmetBVH, origin);
+		bool       brokenHelmet = lostOneSide;
+		if (hasHelmet && !activeHoodMode && !headBVH.Empty() && (lostOneSide || (helmetReshaped && IsArmorDestructionLoaded() && !HidesHead(a_actor, a_headgear)))) {
+			const std::uint64_t cutKey = FitHasher().Value(helmetHash).Value(headHash).Value(origin).Finish();
+			auto                cutShell = g_cutShellMemo.Find(cutKey);
+			cacheStats.Count(cutShell != nullptr);
+			if (!cutShell) {
+				cutShell = g_cutShellMemo.Insert(cutKey, CutSunkenMetal(*helmetBVH, headBVH, origin));
+			}
+			brokenHelmet = lostOneSide || cutShell->holeArea > kMinHoleArea;
+			if (debugLog) {
+				logs::info("  [HairSolver] Metal under the skin: {:.1f} square units, vertices added by another mod: {}{}", cutShell->holeArea, helmetReshaped, brokenHelmet ? " — fitting the hair without it" : "");
+			}
+			if (brokenHelmet) {
+				helmetBVH = std::shared_ptr<const HelmetBVH>(cutShell, &cutShell->bvh);
+			}
+		}
+		const HelmetBVH& bvh = *helmetBVH;
 
 		RE::NiPoint3 circletOrigin = origin;
 		if (headAABB.IsValid()) {
@@ -4711,6 +5628,7 @@ namespace DynamicHelmetHair::HairSolver
 
 		const bool wantRimProfile = hasHelmet && !activeHoodMode && (rimFeatherHeight > 0.0f || rimSlopeFactor > 0.0f);
 		const bool closeEarOpenings = hasHelmet && !activeHoodMode && Settings::IsCloseEarOpenings();
+		const bool easeAtOpenings = hasHelmet && Settings::IsEaseHairAtOpenings();
 		// Fitted positions per hair geometry, for hiding hair that would still reach outside the helmet shell.
 		const bool hideOutsideShell = hasHelmet && !activeHoodMode && Settings::IsHideHairOutsideHelmet();
 
@@ -4739,7 +5657,9 @@ namespace DynamicHelmetHair::HairSolver
 		                                   .Value(circletFeatherHeight)
 		                                   .Value(wantRimProfile)
 		                                   .Value(closeEarOpenings)
+		                                   .Value(easeAtOpenings)
 		                                   .Value(hideOutsideShell)
+		                                   .Value(brokenHelmet)
 		                                   .Finish();
 
 		// The scene key plus the hair objects and buffers the fit goes onto. A rebuild of an actor's 3D usually brings
@@ -4793,6 +5713,13 @@ namespace DynamicHelmetHair::HairSolver
 				actorState.appliedFitInputs = 0;
 				RestoreActorStaticHairLocked(actorID, actorState, prevStaticLogs);
 				RestoreActorIBsLocked(actorID, actorState, prevIBLogs);
+				actorState.solvedPartitions.clear();
+				for (auto* geom : a_staticHairGeoms) {
+					const auto* skinInst = geom && !IsCollisionProxyGeometry(geom) ? geom->GetGeometryRuntimeData().skinInstance.get() : nullptr;
+					if (skinInst) {
+						actorState.solvedPartitions.emplace_back(RE::NiPointer<RE::BSGeometry>(geom), skinInst->skinPartition);
+					}
+				}
 				RefreshActiveFaceNodeIndexLocked();
 			}
 		}
@@ -4801,29 +5728,45 @@ namespace DynamicHelmetHair::HairSolver
 		CircletProfile      circletProfile;
 		AzimuthalRimProfile rimProfile;
 		HelmetCoverGrid     coverGrid;
+		BrokenShellEdge     brokenEdge;
+		OpeningEdge         openingEdge;
 		const auto          cachedScene = g_sceneFitMemo.Find(sceneKey);
 		cacheStats.Count(cachedScene != nullptr);
 		if (cachedScene) {
 			circletProfile = cachedScene->circletProfile;
 			coverGrid = cachedScene->coverGrid;
 			rimProfile = cachedScene->rimProfile;
+			brokenEdge = cachedScene->brokenEdge;
+			openingEdge = cachedScene->openingEdge;
 		} else {
 			if (hasCirclet) {
 				HelmetBVH circletBVH;
 				circletBVH.Build(circletTris);
 				circletProfile = BuildCircletProfile(circletBVH, circletTris, headBVH, circletOrigin, circletMode == 2, circletFeatherHeight);
 			}
-			if (wantRimProfile || closeEarOpenings) {
-				coverGrid = SampleHelmetCoverGrid(bvh, origin, helmetAABB, closeEarOpenings);
+			if (wantRimProfile || closeEarOpenings || easeAtOpenings) {
+				coverGrid = SampleHelmetCoverGrid(bvh, origin, helmetAABB, closeEarOpenings || easeAtOpenings ? HelmetCoverGrid::kSphereRows : 0);
+				HelmetCoverGrid wornGrid;
+				if (easeAtOpenings) {
+					wornGrid = brokenHelmet ? SampleHelmetCoverGrid(*wholeHelmetBVH, origin, helmetAABB, HelmetCoverGrid::kSphereRows) : coverGrid;
+				}
 				if (closeEarOpenings) {
 					// Before the rim profile, so hair below a closed ear slot feathers back out like hair below the rim.
 					CloseEarOpenings(coverGrid, headBVH, origin);
+				}
+				if (easeAtOpenings) {
+					openingEdge = FindOpeningEdge(coverGrid, wornGrid, headBVH, origin, lostOneSide);
+					coverGrid.enclosed = openingEdge.enclosed;
 				}
 				if (wantRimProfile) {
 					rimProfile = BuildAzimuthalRimProfile(coverGrid);
 				}
 			}
-			g_sceneFitMemo.Insert(sceneKey, SceneFitResult{ circletProfile, coverGrid, rimProfile });
+			rimProfile.hood = activeHoodMode;
+			if (brokenHelmet) {
+				brokenEdge = FindBrokenShellEdge(bvh, *wholeHelmetBVH, origin, helmetAABB, lostOneSide);
+			}
+			g_sceneFitMemo.Insert(sceneKey, SceneFitResult{ circletProfile, coverGrid, rimProfile, brokenEdge, openingEdge });
 		}
 
 		if (hasCirclet) {
@@ -4877,6 +5820,17 @@ namespace DynamicHelmetHair::HairSolver
 				SafeStr(a_circlet->GetName()));
 		}
 
+		if (!brokenEdge.samples.empty() && debugLog) {
+			logs::info("  [HairSolver] Broken helmet (lost one side: {}): easing the hair along its edges ({} samples)", lostOneSide, brokenEdge.samples.size());
+		}
+
+		if (easeAtOpenings && debugLog) {
+			logs::info(
+				"  [HairSolver] Openings: easing the hair along {} edge sample(s), {} cell(s) in eye holes",
+				openingEdge.samples.size(),
+				std::count(openingEdge.enclosed.begin(), openingEdge.enclosed.end(), std::uint8_t{ 1 }));
+		}
+
 		if (closeEarOpenings && debugLog) {
 			std::uint32_t posXCells = 0;
 			for (std::size_t r = 0; r < coverGrid.rows; ++r) {
@@ -4910,9 +5864,11 @@ namespace DynamicHelmetHair::HairSolver
 				}
 			}
 		}
-		const HelmetCoverGrid* closedOpenings = coverGrid.closedCells > 0 ? &coverGrid : nullptr;
+		const HelmetCoverGrid* closedOpenings = coverGrid.closedCells > 0 || !coverGrid.enclosed.empty() ? &coverGrid : nullptr;
 
 		FittedHairPositions fittedHeadPos;
+		PinnedVertices      pinnedVerts;
+		const bool          keepCheckedVertices = a_actor->IsPlayerRef() && IsHairPositionerLoaded();
 
 		// Prune any dynamic backups for shapes no longer present on this actor before solving
 		{
@@ -5022,7 +5978,10 @@ namespace DynamicHelmetHair::HairSolver
 						bvh,
 						headBVH,
 						rimProfile,
+						brokenEdge,
 						closedOpenings,
+						coverGrid,
+						openingEdge,
 						activeMargin,
 						rimFeatherHeight,
 						rimSlopeFactor);
@@ -5096,8 +6055,10 @@ namespace DynamicHelmetHair::HairSolver
 			const std::uint32_t              maxPushIdx = pushResult->maxPushIdx;
 			const float                      maxPushDist = pushResult->maxPushDist;
 
-			bool wrote = false;
-			bool activeDeform = false;
+			bool                       wrote = false;
+			bool                       activeDeform = false;
+			std::vector<std::uint32_t> pinned;
+			std::uint32_t              sentinelIdx = maxPushIdx;
 			{
 				std::scoped_lock lock(g_cacheMutex);
 				auto             actorIt = g_actorStates.find(actorID);
@@ -5116,6 +6077,29 @@ namespace DynamicHelmetHair::HairSolver
 							packed[i][2] = solvedRaw[i].z;
 							packed[i][3] = it->second.originalW[i];
 						}
+						if (keepCheckedVertices) {
+							constexpr float kMinStretch = 0.05f;
+							for (const auto v : HairBase::CheckedVertices(vertCount)) {
+								if ((solvedRaw[v] - originalPositions[v]).Length() > kMinStretch) {
+									pinned.push_back(static_cast<std::uint32_t>(v));
+								}
+								packed[v][0] = originalPositions[v].x;
+								packed[v][1] = originalPositions[v].y;
+								packed[v][2] = originalPositions[v].z;
+							}
+							// The sentinel has to be a pushed vertex.
+							const auto checked = HairBase::CheckedVertices(vertCount);
+							if (std::find(checked.begin(), checked.end(), sentinelIdx) != checked.end()) {
+								float best = 0.0f;
+								for (std::uint32_t v = 0; v < vertCount; ++v) {
+									const float d = (solvedRaw[v] - originalPositions[v]).SqrLength();
+									if (d > best && std::find(checked.begin(), checked.end(), v) == checked.end()) {
+										best = d;
+										sentinelIdx = v;
+									}
+								}
+							}
+						}
 
 						auto& dynData = shape->GetDynamicTrishapeRuntimeData();
 						{
@@ -5132,9 +6116,10 @@ namespace DynamicHelmetHair::HairSolver
 						if (wrote) {
 							activeDeform = (pushedVerts > 0 && maxPushDist > 0.1f);
 							it->second.deformedVec4 = std::move(packed);
-							it->second.sentinelIndex = maxPushIdx;
+							it->second.sentinelIndex = sentinelIdx;
 							it->second.isDeformed = (pushedVerts > 0);
 							it->second.hasActiveDeformation = activeDeform;
+							it->second.originalChanged = false;
 							RefreshActiveFaceNodeIndexLocked();
 						}
 					}
@@ -5145,9 +6130,13 @@ namespace DynamicHelmetHair::HairSolver
 				if (hideOutsideShell) {
 					fittedHeadPos[shape] = pushResult->fittedHead;
 				}
+				const std::size_t pinnedCount = pinned.size();
+				if (!pinned.empty()) {
+					pinnedVerts.emplace(shape, std::move(pinned));
+				}
 				if (debugLog) {
 					logs::info(
-						"  [HairSolver] '{}': pushed {}/{} verts (feathered={} skullClamped={} earOpening={} circlet={}) | margin={:.2f} (smp={}) | maxPush={:.3f} | sentinelIdx={} | active={}{}",
+						"  [HairSolver] '{}': pushed {}/{} verts (feathered={} skullClamped={} earOpening={} circlet={}) | margin={:.2f} (smp={}) | maxPush={:.3f} | sentinelIdx={} | active={}{}{}",
 						shapeName,
 						pushedVerts,
 						vertCount,
@@ -5158,9 +6147,10 @@ namespace DynamicHelmetHair::HairSolver
 						activeMargin,
 						isSmp,
 						maxPushDist,
-						maxPushIdx,
+						sentinelIdx,
 						activeDeform,
-						pushCached ? " | cached" : "");
+						pushCached ? " | cached" : "",
+						pinnedCount > 0 ? std::format(" | left {} checked vert(s) unpushed for Hair Positioner", pinnedCount) : "");
 				}
 			} else {
 				logs::warn(
@@ -5488,7 +6478,10 @@ namespace DynamicHelmetHair::HairSolver
 							bvh,
 							headBVH,
 							rimProfile,
+							brokenEdge,
 							closedOpenings,
+							coverGrid,
+							openingEdge,
 							job.activeMargin,
 							rimFeatherHeight,
 							rimSlopeFactor);
@@ -5715,6 +6708,9 @@ namespace DynamicHelmetHair::HairSolver
 								g_patchedStaticVBToActor[td] = actorID;
 							}
 						}
+						if (job.isFloatPos && !backup.patchedTriShapes.empty()) {
+							backup.mark = MarkRawVertices(backup.patchedTriShapes.front(), job.posOff);
+						}
 
 						g_actorStates[actorID].staticBackups.push_back(std::move(backup));
 					}
@@ -5765,19 +6761,20 @@ namespace DynamicHelmetHair::HairSolver
 			}
 		}
 
+		if (lockCoveredSmp) {
+			// Static SMP hair was locked in the static solve above.
+			if (!ApplyCoveredSmpHairLock(actorID, a_dynamicHairShapes, origin, bvh, closedOpenings, smpLockBlendDist, sceneKey, cacheStats, debugLog)) {
+				fitComplete = false;
+			}
+		}
 		if (activeHoodMode) {
 			HairTrimParams hoodTrim;
 			hoodTrim.mode = HairTrimMode::kHoodCut;
 			hoodTrim.origin = origin;
+			hoodTrim.pinned = &pinnedVerts;
 			ApplyHairIndexBufferTrim(actorID, a_dynamicHairShapes, a_staticHairGeoms, hoodTrim, debugLog);
 		} else {
-			if (lockCoveredSmp) {
-				// Static SMP hair was locked in the static solve above.
-				if (!ApplyCoveredSmpHairLock(actorID, a_dynamicHairShapes, origin, bvh, closedOpenings, smpLockBlendDist, sceneKey, cacheStats, debugLog)) {
-					fitComplete = false;
-				}
-			}
-			if (hideOutsideShell || cullDeepCoveredSmp) {
+			if (hideOutsideShell || cullDeepCoveredSmp || !pinnedVerts.empty()) {
 				// hideOutsideShell keeps hair under the helmet drawn (it shows through gaps in the helmet) and hides
 				// only what still reaches outside the shell after the push. The deep-cover cull hides all covered SMP
 				// hair instead; without the lock above, physics swings covered strands out and that hides most of it.
@@ -5786,7 +6783,11 @@ namespace DynamicHelmetHair::HairSolver
 				coverTrim.origin = origin;
 				coverTrim.helmetBVH = &bvh;
 				coverTrim.hideOutsideShell = hideOutsideShell;
+				coverTrim.headBVH = &headBVH;
 				coverTrim.fittedHeadPos = &fittedHeadPos;
+				coverTrim.brokenEdge = &brokenEdge;
+				coverTrim.keepHairInOpenings = IsArmorDestructionLoaded();
+				coverTrim.pinned = &pinnedVerts;
 				coverTrim.cullDeepCoveredSmp = cullDeepCoveredSmp;
 				coverTrim.coveredCullDepth = coveredCullDepth;
 				coverTrim.sceneKey = sceneKey;
@@ -5816,6 +6817,22 @@ namespace DynamicHelmetHair::HairSolver
 		return activeHoodMode ? SolveOutcome::kAppliedHoodMode : SolveOutcome::kAppliedOpenHelmet;
 	}
 
+	bool IsHairChangedByOtherMod(RE::FormID a_actorID)
+	{
+		std::shared_lock lock(g_cacheMutex);
+		const auto       it = g_actorStates.find(a_actorID);
+		if (it == g_actorStates.end()) {
+			return false;
+		}
+		const auto& state = it->second;
+		return std::any_of(state.dynamicBackups.begin(), state.dynamicBackups.end(), [](const auto& a_entry) { return a_entry.second.originalChanged; }) ||
+		       std::any_of(state.solvedPartitions.begin(), state.solvedPartitions.end(), [](const auto& a_entry) {
+			       const auto* skinInst = a_entry.first->GetGeometryRuntimeData().skinInstance.get();
+			       return !skinInst || skinInst->skinPartition != a_entry.second;
+		       }) ||
+		       !AreSwappedBuffersIntactLocked(state);
+	}
+
 	void ReapplyIfOverwritten(
 		const char*          a_source,
 		RE::BSFaceGenNiNode* a_faceNode,
@@ -5835,6 +6852,7 @@ namespace DynamicHelmetHair::HairSolver
 
 		const bool debugLog = Settings::IsDebugLogging();
 		std::vector<TriggerRecord> triggers;
+		std::vector<const RE::BSDynamicTriShape*> movedShapes;  // rewritten with something other than the unfitted hair
 		std::uint32_t              dismemberReenabled = 0;
 		std::uint32_t              unculledCount = 0;
 
@@ -5873,17 +6891,37 @@ namespace DynamicHelmetHair::HairSolver
 					RE::BSSpinLockGuard locker(dynData.lock);
 					if (dynData.dynamicData &&
 					    dynData.dynamicData == backup.dynamicDataPtr &&
-					    dynData.dataSize >= backup.vertexCount * 16u) {
-						const auto*         floats = static_cast<const float*>(dynData.dynamicData);
+					    dynData.dataSize >= backup.vertexCount * 16u &&
+					    !backup.originalChanged) {
+						const auto* floats = static_cast<const float*>(dynData.dynamicData);
+						const auto  distSqTo = [&](std::size_t a_v, float a_x, float a_y, float a_z) {
+							const float dx = floats[a_v * 4 + 0] - a_x;
+							const float dy = floats[a_v * 4 + 1] - a_y;
+							const float dz = floats[a_v * 4 + 2] - a_z;
+							return dx * dx + dy * dy + dz * dz;
+						};
+						const auto distSqToFit = [&](std::size_t a_v) {
+							const auto& def = backup.deformedVec4[a_v];
+							return distSqTo(a_v, def[0], def[1], def[2]);
+						};
+						constexpr float     kSameDistSq = HairBase::kSameVertex * HairBase::kSameVertex;
 						const std::uint32_t si = backup.sentinelIndex;
-						const auto&         def = backup.deformedVec4[si];
+						float               distSq = distSqToFit(si);
+						for (const auto v : HairBase::CheckedVertices(backup.vertexCount)) {
+							distSq = (std::max)(distSq, distSqToFit(v));
+						}
 
-						const float dx = floats[si * 4 + 0] - def[0];
-						const float dy = floats[si * 4 + 1] - def[1];
-						const float dz = floats[si * 4 + 2] - def[2];
-						const float distSq = dx * dx + dy * dy + dz * dz;
+						// The engine rebuilding the buffer brings back the unfitted hair; anything else is another mod.
+						bool isOriginal = distSq > kSameDistSq;
+						const std::size_t step = (std::max)(std::size_t{ 1 }, static_cast<std::size_t>(backup.vertexCount) / 16);
+						for (std::size_t v = 0; isOriginal && v < backup.vertexCount; v += step) {
+							const auto& o = backup.originalPositions[v];
+							isOriginal = distSqTo(v, o.x, o.y, o.z) <= kSameDistSq;
+						}
 
-						if (distSq > 0.001f) {
+						if (distSq > kSameDistSq && !isOriginal) {
+							movedShapes.push_back(shapePtr);
+						} else if (isOriginal) {
 							std::memcpy(
 								dynData.dynamicData,
 								backup.deformedVec4.data(),
@@ -5927,6 +6965,36 @@ namespace DynamicHelmetHair::HairSolver
 							p->SetAppCulled(false);
 							++unculledCount;
 						}
+					}
+				}
+			}
+		}
+
+		if (!movedShapes.empty()) {
+			std::scoped_lock lock(g_cacheMutex);
+			const auto       faceIt = g_activeFaceNodeToActor.find(a_faceNode);
+			const auto       actorIt = faceIt != g_activeFaceNodeToActor.end() ? g_actorStates.find(faceIt->second) : g_actorStates.end();
+			for (const auto* shapeKey : movedShapes) {
+				if (actorIt == g_actorStates.end()) {
+					break;
+				}
+				const auto it = actorIt->second.dynamicBackups.find(shapeKey);
+				if (it == actorIt->second.dynamicBackups.end() || it->second.originalChanged || it->second.shapeRef.get() != shapeKey) {
+					continue;
+				}
+				auto&      backup = it->second;
+				auto*      shape = backup.shapeRef.get();
+				const auto contents = InspectDynamicBufferLocked(backup, shape);
+				if (contents != HairBase::BufferContents::kSameOriginal && contents != HairBase::BufferContents::kUnknown) {
+					continue;  // still our fit, or moved: the actor's next update fits it again (IsHairChangedByOtherMod)
+				}
+				auto&               dynData = shape->GetDynamicTrishapeRuntimeData();
+				RE::BSSpinLockGuard locker(dynData.lock);
+				if (dynData.dynamicData && dynData.dynamicData == backup.dynamicDataPtr && dynData.dataSize >= backup.vertexCount * 16u) {
+					std::memcpy(dynData.dynamicData, backup.deformedVec4.data(), static_cast<std::size_t>(backup.vertexCount) * 16u);
+					dynData.frameCount = 0;
+					if (debugLog) {
+						triggers.push_back({ backup.shapeName, backup.sentinelIndex, backup.vertexCount, 0.0f });
 					}
 				}
 			}

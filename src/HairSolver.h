@@ -53,6 +53,10 @@ namespace DynamicHelmetHair::HairSolver
 	// Restores every hair shape this actor has deformed, including shapes the engine has since detached.
 	void RestoreActorHair(RE::FormID a_actorID);
 
+	// True when another mod moved this actor's hair, or replaced or rewrote the buffers the fit was put in, since the
+	// last fit: the hair needs fitting again. Cheap enough for every frame.
+	[[nodiscard]] bool IsHairChangedByOtherMod(RE::FormID a_actorID);
+
 	void ReapplyIfOverwritten(
 		const char*          a_source,
 		RE::BSFaceGenNiNode* a_faceNode,

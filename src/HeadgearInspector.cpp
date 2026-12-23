@@ -63,6 +63,18 @@ namespace DynamicHelmetHair
 		constexpr double      kNPCMaintenanceIntervalMs = 500.0;
 		constexpr double      kNPCDiscoveryIntervalMs = 1500.0;
 
+		// Least time between two player re-fits caused only by a change of the helmet's mesh (see
+		// Headgear3DFingerprint), so blows in quick succession do not each cost a solve. NPCs are checked every
+		// kNPCMaintenanceIntervalMs, which is limit enough.
+		constexpr double kMinMeshRefitIntervalMs = 250.0;
+
+		// Player re-fits because another mod changed the hair (HairSolver::IsHairChangedByOtherMod) run right away, so
+		// the unfitted hair is not seen. A mod that keeps changing it would cost one every frame, though: after this
+		// many without a pause, they run at the slower rate.
+		constexpr std::uint32_t kMaxHairRefitsInARow = 120;
+		constexpr double        kSlowHairRefitIntervalMs = 1000.0;
+		constexpr double        kHairRefitPauseMs = 2000.0;
+
 		// Deferred MCM Helper INI sync after JournalMenu (ESC) closes
 		constexpr double                        kMcmSyncDelayMs = 100.0;
 		std::atomic<bool>                       g_mcmSyncPending{ false };
@@ -97,6 +109,24 @@ namespace DynamicHelmetHair
 			bool                          origUnk98{ false };
 		};
 
+		// What a hair fit was built from: the headgear's objects (hash) and the mesh they draw (meshHash). They are
+		// apart because Weapon and Armor Destruction (ProceduralArmorDestruction.dll) dents, holes and splits a worn
+		// helmet by giving the same geometry another skin partition: no object is replaced or hidden.
+		struct Headgear3DFingerprint
+		{
+			std::uint64_t hash{ 0 };
+			std::uint64_t meshHash{ 0 };
+			std::uint32_t triangles{ 0 };  // for the log
+			bool          hasVisibleClone{ false };
+
+			[[nodiscard]] bool SameObjects(const Headgear3DFingerprint& a_other) const noexcept { return hash == a_other.hash; }
+			// Only for the same objects: hidden headgear keeps its fit until it is shown again, which changes hash.
+			[[nodiscard]] bool SameMesh(const Headgear3DFingerprint& a_other) const noexcept
+			{
+				return !hasVisibleClone || meshHash == a_other.meshHash;
+			}
+		};
+
 		struct ActorTrackState
 		{
 			bool                                       openHeadgearActive{ false };
@@ -117,7 +147,7 @@ namespace DynamicHelmetHair
 
 			RE::FormID                            activeHeadgearFormID{ 0 };  // the helmet/hood, or the circlet worn alone
 			RE::FormID                            activeCircletFormID{ 0 };   // circlet fitted along with it (iCircletMode)
-			std::uint64_t                         activeHeadgear3DFingerprint{ 0 };  // ComputeFitFingerprint of both
+			Headgear3DFingerprint                 activeHeadgear3DFingerprint{};  // ComputeFitFingerprint of both
 			bool                                  headgearHiddenByExternalMod{ false };
 		};
 
@@ -130,6 +160,25 @@ namespace DynamicHelmetHair
 
 		std::chrono::steady_clock::time_point g_lastNPCMaintenanceTime{};
 		std::chrono::steady_clock::time_point g_lastNPCDiscoveryTime{};
+		std::chrono::steady_clock::time_point g_lastPlayerMeshRefitTime{};
+		std::chrono::steady_clock::time_point g_lastPlayerHairRefitTime{};
+		std::uint32_t                         g_playerHairRefitsInARow{ 0 };
+
+		// Player tick only (main thread). True when a re-fit may run now; counts it.
+		bool TakePlayerHairRefitTurn(std::chrono::steady_clock::time_point a_now)
+		{
+			const double sinceLastMs = std::chrono::duration<double, std::milli>(a_now - g_lastPlayerHairRefitTime).count();
+			if (sinceLastMs >= kHairRefitPauseMs) {
+				g_playerHairRefitsInARow = 0;
+			} else if (g_playerHairRefitsInARow >= kMaxHairRefitsInARow && sinceLastMs < kSlowHairRefitIntervalMs) {
+				return false;
+			}
+			if (++g_playerHairRefitsInARow == kMaxHairRefitsInARow) {
+				logs::warn("[HairMonitor] Another mod keeps changing the player's hair; fitting it at most once a second until it stops");
+			}
+			g_lastPlayerHairRefitTime = a_now;
+			return true;
+		}
 
 		void EnqueueNPCUpdate(RE::FormID a_actorID)
 		{
@@ -328,12 +377,6 @@ namespace DynamicHelmetHair
 			return true;
 		}
 
-		struct Headgear3DFingerprint
-		{
-			std::uint64_t hash{ 0 };
-			bool          hasVisibleClone{ false };
-		};
-
 		Headgear3DFingerprint ComputeHeadgear3DFingerprint(RE::Actor* a_actor, RE::TESObjectARMO* a_headgear)
 		{
 			Headgear3DFingerprint result;
@@ -351,6 +394,12 @@ namespace DynamicHelmetHair
 				hash ^= a_val;
 				hash *= 0x100000001b3ULL;
 			};
+			std::uint64_t meshHash = 0xcbf29ce484222325ULL;
+			auto mixMesh = [&](std::uint64_t a_val) {
+				meshHash ^= a_val;
+				meshHash *= 0x100000001b3ULL;
+			};
+			const RE::NiAVObject* lastClone = nullptr;  // headgear in several slots can share one clone
 
 			for (std::uint32_t i = 0; i < RE::BIPED_OBJECTS::kEditorTotal; ++i) {
 				const auto& bipObj = biped->objects[i];
@@ -366,30 +415,91 @@ namespace DynamicHelmetHair
 				mix(reinterpret_cast<std::uintptr_t>(bipObj.addon));
 				mix(reinterpret_cast<std::uintptr_t>(clone));
 				mix(static_cast<std::uint64_t>(visible));
+
+				if (!clone || clone == lastClone) {
+					continue;
+				}
+				lastClone = clone;
+				RE::BSVisit::TraverseScenegraphGeometries(clone, [&](RE::BSGeometry* a_geom) {
+					const auto* skinInst = a_geom ? a_geom->GetGeometryRuntimeData().skinInstance.get() : nullptr;
+					const auto* skinPart = skinInst ? skinInst->skinPartition.get() : nullptr;
+					const auto* parts = skinPart ? skinPart->partitions.data() : nullptr;
+					if (!parts) {
+						return RE::BSVisit::BSVisitControl::kContinue;
+					}
+					// The counts too: a new partition can get the address of a freed one.
+					mixMesh(reinterpret_cast<std::uintptr_t>(skinPart));
+					mixMesh(skinPart->vertexCount);
+					const std::uint32_t numParts = (std::min)(skinPart->numPartitions, 256u);
+					// A few vertices, to notice a helmet moved in place (Hair Positioner can move it along with the hair).
+					if (auto* td = numParts > 0 ? parts[0].buffData : nullptr; td && td->rawVertexData && skinPart->vertexCount > 0) {
+						auto                vertexDesc = td->vertexDesc;
+						const std::uint32_t stride = vertexDesc.GetSize();
+						const std::uint32_t lastVertex = skinPart->vertexCount - 1;
+						if (std::array<std::uint32_t, 3> position{}; stride >= sizeof(position)) {
+							for (const std::uint32_t v : { 0u, lastVertex / 2, lastVertex }) {
+								std::memcpy(position.data(), td->rawVertexData + static_cast<std::size_t>(v) * stride, sizeof(position));
+								for (const auto word : position) {
+									mixMesh(word);
+								}
+							}
+						}
+					}
+					for (std::uint32_t p = 0; p < numParts; ++p) {
+						mixMesh(parts[p].triangles);
+						result.triangles += parts[p].triangles;
+					}
+					return RE::BSVisit::BSVisitControl::kContinue;
+				});
 			}
 
 			result.hash = hash;
+			result.meshHash = meshHash;
 			return result;
 		}
 
 		// Fingerprint of the 3D a hair fit was built from: the helmet or hood and, when fitted too, the circlet.
-		std::uint64_t ComputeFitFingerprint(RE::Actor* a_actor, RE::TESObjectARMO* a_headgear, RE::TESObjectARMO* a_circlet)
+		Headgear3DFingerprint ComputeFitFingerprint(RE::Actor* a_actor, RE::TESObjectARMO* a_headgear, RE::TESObjectARMO* a_circlet)
 		{
 			if (!a_headgear) {
 				a_headgear = a_circlet;
 				a_circlet = nullptr;
 			}
-			std::uint64_t hash = ComputeHeadgear3DFingerprint(a_actor, a_headgear).hash;
+			auto fp = ComputeHeadgear3DFingerprint(a_actor, a_headgear);
 			if (a_circlet && a_circlet != a_headgear) {
-				hash ^= ComputeHeadgear3DFingerprint(a_actor, a_circlet).hash * 0x9E3779B97F4A7C15ULL;
+				const auto circletFp = ComputeHeadgear3DFingerprint(a_actor, a_circlet);
+				fp.hash ^= circletFp.hash * 0x9E3779B97F4A7C15ULL;
+				fp.meshHash ^= circletFp.meshHash * 0x9E3779B97F4A7C15ULL;
+				fp.triangles += circletFp.triangles;
+				fp.hasVisibleClone = fp.hasVisibleClone || circletFp.hasVisibleClone;
 			}
-			return hash;
+			return fp;
 		}
 
-		std::uint64_t ComputeTrackedFitFingerprint(RE::Actor* a_actor, RE::TESObjectARMO* a_gear, RE::FormID a_circletID)
+		Headgear3DFingerprint ComputeTrackedFitFingerprint(RE::Actor* a_actor, RE::TESObjectARMO* a_gear, RE::FormID a_circletID)
 		{
 			auto* circlet = a_circletID != 0 ? RE::TESForm::LookupByID<RE::TESObjectARMO>(a_circletID) : nullptr;
 			return ComputeFitFingerprint(a_actor, a_gear, circlet);
+		}
+
+		void LogHeadgear3DChange(RE::FormID a_actorID, const Headgear3DFingerprint& a_from, const Headgear3DFingerprint& a_to)
+		{
+			if (!Settings::IsDebugLogging()) {
+				return;
+			}
+			if (a_to.SameObjects(a_from)) {
+				logs::info(
+					"[Biped3DMonitor] Actor 0x{:08X} headgear mesh changed on the same objects ({} -> {} triangles) — refreshing",
+					a_actorID,
+					a_from.triangles,
+					a_to.triangles);
+			} else {
+				logs::info(
+					"[Biped3DMonitor] Actor 0x{:08X} headgear 3D changed (0x{:016X} -> 0x{:016X}) — refreshing",
+					a_actorID,
+					a_from.hash,
+					a_to.hash);
+			}
 		}
 
 		struct ArmorHeadClassification
@@ -1910,6 +2020,14 @@ namespace DynamicHelmetHair
 		}
 	}
 
+	bool HeadgearInspector::HandlesActor(RE::Actor* a_actor)
+	{
+		if (!a_actor || !Settings::IsEnabled()) {
+			return false;
+		}
+		return a_actor->IsPlayerRef() || IsEligibleNPC(a_actor, nullptr, false);
+	}
+
 	void HeadgearInspector::RefreshAllActiveActors()
 	{
 		if (auto* taskInterface = SKSE::GetTaskInterface()) {
@@ -2171,8 +2289,8 @@ namespace DynamicHelmetHair
 			{
 				RE::FormID    activeGearID = 0;
 				RE::FormID    activeCircletID = 0;
-				std::uint64_t savedFp = 0;
 				bool          retryActive = false;
+				Headgear3DFingerprint savedFp;
 				{
 					std::scoped_lock lock(g_trackerMutex);
 					if (auto it = g_actorTrackers.find(playerID); it != g_actorTrackers.end()) {
@@ -2186,15 +2304,16 @@ namespace DynamicHelmetHair
 				if (activeGearID != 0 && !retryActive) {
 					if (auto* gear = RE::TESForm::LookupByID<RE::TESObjectARMO>(activeGearID)) {
 						const auto curFp = ComputeTrackedFitFingerprint(a_player, gear, activeCircletID);
-						if (curFp != savedFp) {
-							if (Settings::IsDebugLogging()) {
-								logs::info(
-									"[Biped3DMonitor] Actor 0x{:08X} headgear 3D changed (0x{:016X} -> 0x{:016X}) — refreshing",
-									playerID,
-									savedFp,
-									curFp);
-							}
+						if (!curFp.SameObjects(savedFp)) {
+							LogHeadgear3DChange(playerID, savedFp, curFp);
 							UpdateActorHeadgear(a_player, "Biped3DChanged", false);
+						} else if (!curFp.SameMesh(savedFp) &&
+						           std::chrono::duration<double, std::milli>(now - g_lastPlayerMeshRefitTime).count() >= kMinMeshRefitIntervalMs) {
+							g_lastPlayerMeshRefitTime = now;
+							LogHeadgear3DChange(playerID, savedFp, curFp);
+							UpdateActorHeadgear(a_player, "Biped3DChanged:Mesh", false);
+						} else if (curFp.SameMesh(savedFp) && HairSolver::IsHairChangedByOtherMod(playerID) && TakePlayerHairRefitTurn(now)) {
+							UpdateActorHeadgear(a_player, "HairChangedByOtherMod", false);
 						}
 					}
 				}
@@ -2267,7 +2386,7 @@ namespace DynamicHelmetHair
 				bool          retryActive = false;
 				RE::FormID    activeGearID = 0;
 				RE::FormID    activeCircletID = 0;
-				std::uint64_t savedFp = 0;
+				Headgear3DFingerprint savedFp;
 				{
 					std::scoped_lock lock(g_trackerMutex);
 					if (auto it = g_actorTrackers.find(npcID); it != g_actorTrackers.end()) {
@@ -2306,15 +2425,12 @@ namespace DynamicHelmetHair
 				} else if (!retryActive && activeGearID != 0) {
 					if (auto* gear = RE::TESForm::LookupByID<RE::TESObjectARMO>(activeGearID)) {
 						const auto curFp = ComputeTrackedFitFingerprint(actor, gear, activeCircletID);
-						if (curFp != savedFp) {
-							if (Settings::IsDebugLogging()) {
-								logs::info(
-									"[Biped3DMonitor] Actor 0x{:08X} headgear 3D changed (0x{:016X} -> 0x{:016X}) — refreshing",
-									npcID,
-									savedFp,
-									curFp);
-							}
-							UpdateActorHeadgear(actor, "NPC:Biped3DChanged", false);
+						const bool sameObjects = curFp.SameObjects(savedFp);
+						if (!sameObjects || !curFp.SameMesh(savedFp)) {
+							LogHeadgear3DChange(npcID, savedFp, curFp);
+							UpdateActorHeadgear(actor, sameObjects ? "NPC:Biped3DChanged:Mesh" : "NPC:Biped3DChanged", false);
+						} else if (HairSolver::IsHairChangedByOtherMod(npcID)) {
+							UpdateActorHeadgear(actor, "NPC:HairChangedByOtherMod", false);
 						}
 					}
 				}
@@ -2658,7 +2774,7 @@ namespace DynamicHelmetHair
 				std::scoped_lock lock(g_trackerMutex);
 				auto& track = g_actorTrackers[actorID];
 				changed = track.activeHeadgearFormID != state.activeHeadgear->GetFormID() ||
-					track.activeHeadgear3DFingerprint != fp.hash || !track.headgearHiddenByExternalMod;
+					!track.activeHeadgear3DFingerprint.SameObjects(fp) || !track.headgearHiddenByExternalMod;
 				RestoreHoodCulledAccessories(track);
 				// Don't re-hide the hair we unhid: the engine already re-evaluated hair visibility when it attached
 				// the replacement model. Dynamic Armor Variants variants such as Helmet Toggle 2 / Dynamic Lowered
@@ -2671,7 +2787,7 @@ namespace DynamicHelmetHair
 				// real headgear's own addon/model returns, without an equip event.
 				track.activeHeadgearFormID = state.activeHeadgear->GetFormID();
 				track.activeCircletFormID = 0;
-				track.activeHeadgear3DFingerprint = fp.hash;
+				track.activeHeadgear3DFingerprint = fp;
 				track.headgearHiddenByExternalMod = true;
 			}
 			if (changed) logs::info("[OG-TRANSMOG-GUARD1] actor=0x{:08X} gear=0x{:08X} '{}' displayed addon does not belong to worn headgear; restored hair and suspended fitting until its model changes", actorID, state.activeHeadgear->GetFormID(), SafeStr(state.activeHeadgear->GetName()));
@@ -2723,7 +2839,7 @@ namespace DynamicHelmetHair
 					ClearTrackedHairGeoms(track);
 					track.activeHeadgearFormID = 0;
 					track.activeCircletFormID = 0;
-					track.activeHeadgear3DFingerprint = 0;
+					track.activeHeadgear3DFingerprint = {};
 					track.headgearHiddenByExternalMod = false;
 
 					if (state.hasHiddenHairHeadgear) {
@@ -2912,7 +3028,7 @@ namespace DynamicHelmetHair
 					ClearTrackedHairGeoms(track);
 					track.activeHeadgearFormID = 0;
 					track.activeCircletFormID = 0;
-					track.activeHeadgear3DFingerprint = 0;
+					track.activeHeadgear3DFingerprint = {};
 					track.headgearHiddenByExternalMod = false;
 					reHidPartitions = RehidePreviouslyUnhiddenHair(track, discovery.allGeoms);
 					ClearHoodCulledAccessories(track);

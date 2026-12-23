@@ -45,12 +45,16 @@ namespace DynamicHelmetHair::Settings
 	void                       SetCloseEarOpenings(bool a_enabled) noexcept;
 	[[nodiscard]] bool         IsHideHairOutsideHelmet() noexcept;
 	void                       SetHideHairOutsideHelmet(bool a_enabled) noexcept;
+	[[nodiscard]] bool         IsEaseHairAtOpenings() noexcept;
+	void                       SetEaseHairAtOpenings(bool a_enabled) noexcept;
 	[[nodiscard]] float        GetRimFeatherHeight() noexcept;
 	void                       SetRimFeatherHeight(float a_value) noexcept;
 	[[nodiscard]] float        GetRimSlopeFactor() noexcept;
 	void                       SetRimSlopeFactor(float a_value) noexcept;
 	[[nodiscard]] std::int32_t GetHoodHairMode() noexcept;
 	void                       SetHoodHairMode(std::int32_t a_mode) noexcept;
+	[[nodiscard]] bool         IsHoodHairPhysics() noexcept;
+	void                       SetHoodHairPhysics(bool a_enabled) noexcept;
 	[[nodiscard]] float        GetHoodDrapeThresholdZ() noexcept;
 	[[nodiscard]] float        GetHoodCutBottomOffsetZ() noexcept;
 	[[nodiscard]] float        GetHoodCutBackOffsetY() noexcept;
