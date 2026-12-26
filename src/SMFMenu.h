@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 hasaryo
-//
-// This file is part of Dynamic Helmet Hair and is licensed under the
-// GNU General Public License v3.0 or later with the CommonLibSSE-NG
-// Modding Exception. See LICENSE.txt and EXCEPTIONS.md for details.
+// Copyright (C) 2026 hasaryo (Skyrim LE backport)
 
 #pragma once
 

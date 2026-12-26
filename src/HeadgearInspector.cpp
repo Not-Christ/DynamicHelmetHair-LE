@@ -1,48 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 hasaryo
-//
-// This file is part of Dynamic Helmet Hair and is licensed under the
-// GNU General Public License v3.0 or later with the CommonLibSSE-NG
-// Modding Exception. See LICENSE.txt and EXCEPTIONS.md for details.
+// Copyright (C) 2026 hasaryo (Skyrim LE backport)
 
+#include "pch.h"
 #include "HeadgearInspector.h"
 #include "HeadgearAppearanceGuard.h"
 #include "HairSolver.h"
 #include "Settings.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <Windows.h>
-
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <cctype>
-#include <chrono>
-#include <deque>
-#include <mutex>
-#include <span>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <unordered_set>
+#include <ranges>
 
 namespace DynamicHelmetHair
 {
 	namespace
 	{
-		using Slot = RE::BGSBipedObjectForm::BipedObjectSlot;
-		using SlotMask = REX::TEnumSet<Slot, std::uint32_t>;
+		using Slot = RE::BIPED_MODEL::BipedObjectSlot;
 
-		constexpr std::uint32_t kHeadSlotMaskBits =
-			std::to_underlying(Slot::kHead) |
-			std::to_underlying(Slot::kHair) |
-			std::to_underlying(Slot::kLongHair) |
-			std::to_underlying(Slot::kCirclet);
+		constexpr std::uint32_t kSlotHead     = static_cast<std::uint32_t>(Slot::kHead);     // 1 << 0 (slot 30)
+		constexpr std::uint32_t kSlotHair     = static_cast<std::uint32_t>(Slot::kHair);     // 1 << 1 (slot 31)
+		constexpr std::uint32_t kSlotBody     = static_cast<std::uint32_t>(Slot::kBody);     // 1 << 2 (slot 32)
+		constexpr std::uint32_t kSlotLongHair = static_cast<std::uint32_t>(Slot::kLongHair); // 1 << 11 (slot 41)
+		constexpr std::uint32_t kSlotCirclet  = static_cast<std::uint32_t>(Slot::kCirclet);  // 1 << 12 (slot 42)
+
+		constexpr std::uint32_t kHeadSlotMaskBits = kSlotHead | kSlotHair | kSlotLongHair | kSlotCirclet;
+
+		// BipedAnim::objects[] indices matching Skyrim LE biped slots
+		constexpr std::uint32_t kBipIdxHead     = 0;
+		constexpr std::uint32_t kBipIdxHair     = 1;
+		constexpr std::uint32_t kBipIdxLongHair = 11;
+		constexpr std::uint32_t kBipIdxCirclet  = 12;
+
+		// TESRace::data.flags bit 1 = kFaceGenHead (bit 0 = kPlayable, bit 2 = kChild)
+		constexpr std::uint32_t kRaceFlagFaceGenHead = 0x00000002u;
 
 		std::atomic<bool> g_updatePending{ false };
 		std::atomic<bool> g_clearCachePending{ false };
@@ -51,8 +39,7 @@ namespace DynamicHelmetHair
 		constexpr std::uint32_t kMaxHelmetRetries = 20;
 		constexpr double        kRetryIntervalMs = 25.0;
 
-		// Hair-attach wait: on an equip the engine can detach the hair headpart and reattach it seconds later,
-		// and no NiNodeUpdateEvent is guaranteed to follow. Poll for the hair instead of relying on that event.
+		// Hair-attach wait constants
 		constexpr std::uint32_t kMaxHairAttachPolls = 50;
 		constexpr double        kHairAttachPollIntervalMs = 200.0;
 
@@ -64,23 +51,13 @@ namespace DynamicHelmetHair
 		constexpr double      kNPCDiscoveryIntervalMs = 1500.0;
 
 		// Least time between two player re-fits caused only by a change of the helmet's mesh (see
-		// Headgear3DFingerprint), so blows in quick succession do not each cost a solve. NPCs are checked every
-		// kNPCMaintenanceIntervalMs, which is limit enough.
-		constexpr double kMinMeshRefitIntervalMs = 250.0;
-
-		// Player re-fits because another mod changed the hair (HairSolver::IsHairChangedByOtherMod) run right away, so
-		// the unfitted hair is not seen. A mod that keeps changing it would cost one every frame, though: after this
-		// many without a pause, they run at the slower rate.
+		// Headgear3DFingerprint), so blows in quick succession do not each cost a solve.
+		constexpr double        kMinMeshRefitIntervalMs = 250.0;
 		constexpr std::uint32_t kMaxHairRefitsInARow = 120;
 		constexpr double        kSlowHairRefitIntervalMs = 1000.0;
 		constexpr double        kHairRefitPauseMs = 2000.0;
 
-		// Deferred MCM Helper INI sync after JournalMenu (ESC) closes
-		constexpr double                        kMcmSyncDelayMs = 100.0;
-		std::atomic<bool>                       g_mcmSyncPending{ false };
-		std::chrono::steady_clock::time_point   g_mcmSyncStartTime{};
-
-		// 1-second physics bone transform probe state (sampled in OnVisible post-FSMP, bDebugLogging only)
+		// 1-second physics bone transform probe state (bDebugLogging only)
 		struct SmpProbeState
 		{
 			std::string                           stateLabel;
@@ -88,9 +65,9 @@ namespace DynamicHelmetHair
 			std::string                           boneName;
 			std::chrono::steady_clock::time_point startTime{};
 			std::chrono::steady_clock::time_point lastSampleTime{};
-			RE::NiPoint3                          startWorldPos;
-			RE::NiPoint3                          startRelHeadPos;
-			RE::NiPoint3                          prevRelHeadPos;
+			RE::NiPoint3                          startWorldPos{};
+			RE::NiPoint3                          startRelHeadPos{};
+			RE::NiPoint3                          prevRelHeadPos{};
 			float                                 maxDeltaRelHead{ 0.0f };
 			float                                 maxDeltaWorld{ 0.0f };
 			std::uint32_t                         frames{ 0 };
@@ -104,23 +81,21 @@ namespace DynamicHelmetHair
 
 		struct DismemberBackupRecord
 		{
-			RE::NiPointer<RE::BSGeometry> geom;
-			std::vector<bool>             origPartitionVisible;
-			bool                          origUnk98{ false };
+			RE::NiRefPtr<RE::NiTriBasedGeom> geom;
+			std::vector<bool>                origPartitionVisible;
+			bool                             origUnk40{ false };
 		};
 
-		// What a hair fit was built from: the headgear's objects (hash) and the mesh they draw (meshHash). They are
-		// apart because Weapon and Armor Destruction (ProceduralArmorDestruction.dll) dents, holes and splits a worn
-		// helmet by giving the same geometry another skin partition: no object is replaced or hidden.
+		// What a hair fit was built from: the headgear's objects (hash) and the mesh they draw (meshHash).
+		// Separate because Weapon and Armor Destruction / runtime mesh editors mutate the worn helmet in place.
 		struct Headgear3DFingerprint
 		{
 			std::uint64_t hash{ 0 };
 			std::uint64_t meshHash{ 0 };
-			std::uint32_t triangles{ 0 };  // for the log
+			std::uint32_t triangles{ 0 };
 			bool          hasVisibleClone{ false };
 
 			[[nodiscard]] bool SameObjects(const Headgear3DFingerprint& a_other) const noexcept { return hash == a_other.hash; }
-			// Only for the same objects: hidden headgear keeps its fit until it is shown again, which changes hash.
 			[[nodiscard]] bool SameMesh(const Headgear3DFingerprint& a_other) const noexcept
 			{
 				return !hasVisibleClone || meshHash == a_other.meshHash;
@@ -129,11 +104,11 @@ namespace DynamicHelmetHair
 
 		struct ActorTrackState
 		{
-			bool                                       openHeadgearActive{ false };
-			std::vector<RE::NiPointer<RE::BSGeometry>> trackedHairGeoms;
-			std::vector<RE::NiPointer<RE::NiAVObject>> unculledNodesByUs;
-			std::vector<DismemberBackupRecord>         dismemberBackups;
-			std::vector<RE::NiPointer<RE::BSGeometry>> hoodCulledAccessories;
+			bool                                         openHeadgearActive{ false };
+			std::vector<RE::NiRefPtr<RE::NiTriBasedGeom>> trackedHairGeoms;
+			std::vector<RE::NiRefPtr<RE::NiAVObject>>    unculledNodesByUs;
+			std::vector<DismemberBackupRecord>           dismemberBackups;
+			std::vector<RE::NiRefPtr<RE::NiTriBasedGeom>> hoodCulledAccessories;
 
 			bool                                  retryActive{ false };
 			RE::FormID                            retryHeadgearFormID{ 0 };
@@ -151,8 +126,8 @@ namespace DynamicHelmetHair
 			bool                                  headgearHiddenByExternalMod{ false };
 		};
 
-		std::mutex                                         g_trackerMutex;
-		std::unordered_map<RE::FormID, ActorTrackState>    g_actorTrackers;
+		std::mutex                                      g_trackerMutex;
+		std::unordered_map<RE::FormID, ActorTrackState> g_actorTrackers;
 
 		std::mutex                     g_npcQueueMutex;
 		std::deque<RE::FormID>         g_npcPendingQueue;
@@ -180,9 +155,42 @@ namespace DynamicHelmetHair
 			return true;
 		}
 
+		const char* SafeStr(const char* a_str) noexcept
+		{
+			return (a_str && a_str[0] != '\0') ? a_str : "<unnamed>";
+		}
+
+		bool ContainsCaseInsensitive(std::string_view a_haystack, std::string_view a_needle)
+		{
+			if (a_needle.empty() || a_haystack.size() < a_needle.size()) {
+				return false;
+			}
+			const auto it = std::search(
+				a_haystack.begin(), a_haystack.end(),
+				a_needle.begin(), a_needle.end(),
+				[](char a_c1, char a_c2) {
+					return std::tolower(static_cast<unsigned char>(a_c1)) ==
+					       std::tolower(static_cast<unsigned char>(a_c2));
+				});
+			return it != a_haystack.end();
+		}
+
+		bool HasAnySubstring(std::string_view a_text, std::span<const std::string_view> a_needles)
+		{
+			if (a_text.empty()) {
+				return false;
+			}
+			for (const auto needle : a_needles) {
+				if (ContainsCaseInsensitive(a_text, needle)) {
+					return true;
+				}
+			}
+			return false;
+		}
+
 		void EnqueueNPCUpdate(RE::FormID a_actorID)
 		{
-			if (a_actorID == 0 || a_actorID == 0x14) {
+			if (a_actorID == 0 || a_actorID == 0x14u) {
 				return;
 			}
 			std::scoped_lock lock(g_npcQueueMutex);
@@ -213,11 +221,12 @@ namespace DynamicHelmetHair
 		}
 
 		void RecordDismemberBackup(
-			ActorTrackState&                                a_track,
-			RE::BSGeometry*                                 a_geom,
-			const RE::BSDismemberSkinInstance::RUNTIME_DATA& a_rd)
+			ActorTrackState&                   a_track,
+			RE::NiTriBasedGeom*                a_geom,
+			const RE::BSDismemberSkinInstance* a_dismember)
 		{
-			if (!a_geom || !a_rd.partitions || a_rd.numPartitions <= 0 || a_rd.numPartitions >= 256) {
+			if (!a_geom || !a_dismember || !a_dismember->partitions ||
+			    a_dismember->numPartitions == 0 || a_dismember->numPartitions >= 256) {
 				return;
 			}
 			for (const auto& existing : a_track.dismemberBackups) {
@@ -227,10 +236,10 @@ namespace DynamicHelmetHair
 			}
 			DismemberBackupRecord rec;
 			rec.geom.reset(a_geom);
-			rec.origUnk98 = a_rd.unk98;
-			rec.origPartitionVisible.reserve(static_cast<std::size_t>(a_rd.numPartitions));
-			for (std::int32_t i = 0; i < a_rd.numPartitions; ++i) {
-				rec.origPartitionVisible.push_back(a_rd.partitions[i].visible);
+			rec.origUnk40 = a_dismember->unk40;
+			rec.origPartitionVisible.reserve(a_dismember->numPartitions);
+			for (std::uint32_t i = 0; i < a_dismember->numPartitions; ++i) {
+				rec.origPartitionVisible.push_back(a_dismember->partitions[i].visible != 0);
 			}
 			a_track.dismemberBackups.push_back(std::move(rec));
 		}
@@ -241,7 +250,7 @@ namespace DynamicHelmetHair
 			a_track.dismemberBackups.clear();
 		}
 
-		void RecordHoodCulledAccessory(ActorTrackState& a_track, RE::BSGeometry* a_geom)
+		void RecordHoodCulledAccessory(ActorTrackState& a_track, RE::NiTriBasedGeom* a_geom)
 		{
 			if (!a_geom) {
 				return;
@@ -258,8 +267,8 @@ namespace DynamicHelmetHair
 		{
 			std::uint32_t restored = 0;
 			for (const auto& geomPtr : a_track.hoodCulledAccessories) {
-				if (geomPtr && geomPtr->GetAppCulled()) {
-					geomPtr->SetAppCulled(false);
+				if (geomPtr && RE::GetAppCulled(geomPtr.get())) {
+					RE::SetAppCulled(geomPtr.get(), false);
 					++restored;
 				}
 			}
@@ -279,9 +288,14 @@ namespace DynamicHelmetHair
 			if (!a_object || a_depth > 128 || !a_out.insert(a_object).second) {
 				return;
 			}
-			if (auto* node = a_object->AsNode()) {
-				for (const auto& child : node->GetChildren()) {
-					CollectSceneObjects(child.get(), a_out, a_depth + 1);
+			if (auto* node = RE::AsNiNode(a_object)) {
+				if (node->m_children.m_data && node->m_children.m_arrayBufLen > 0) {
+					const std::uint16_t count = std::min<std::uint16_t>(node->m_children.m_arrayBufLen, 4096);
+					for (std::uint16_t i = 0; i < count; ++i) {
+						if (auto* child = node->m_children.m_data[i]) {
+							CollectSceneObjects(child, a_out, a_depth + 1);
+						}
+					}
 				}
 			}
 		}
@@ -291,9 +305,9 @@ namespace DynamicHelmetHair
 		// ones (with their references) piled up until the helmet came off, keeping every old hair mesh and its GPU buffers
 		// alive. Call with the hair geometries found in the current 3D.
 		std::size_t PruneDetachedHairRecords(
-			ActorTrackState&                    a_track,
-			RE::Actor*                          a_actor,
-			const std::vector<RE::BSGeometry*>& a_currentHairGeoms)
+			ActorTrackState&                        a_track,
+			RE::Actor*                              a_actor,
+			const std::vector<RE::NiTriBasedGeom*>& a_currentHairGeoms)
 		{
 			if (!a_actor || a_currentHairGeoms.empty() ||
 			    (a_track.unculledNodesByUs.empty() && a_track.dismemberBackups.empty() && a_track.hoodCulledAccessories.empty())) {
@@ -304,7 +318,7 @@ namespace DynamicHelmetHair
 			std::unordered_set<const RE::NiAVObject*> current;
 			for (auto* geom : a_currentHairGeoms) {
 				int depth = 0;
-				for (const RE::NiAVObject* obj = geom; obj && depth < 6; obj = obj->parent, ++depth) {
+				for (const RE::NiAVObject* obj = geom; obj && depth < 6; obj = obj->m_parent, ++depth) {
 					current.insert(obj);
 				}
 			}
@@ -318,8 +332,8 @@ namespace DynamicHelmetHair
 
 			// Otherwise keep whatever is still attached anywhere in the actor's 3D; only the rest is gone for good.
 			std::unordered_set<const RE::NiAVObject*> attached;
-			auto* root3P = a_actor->Get3D(false);
-			auto* root1P = a_actor->Get3D(true);
+			auto* root3P = RE::ActorGet3D(a_actor, false);
+			auto* root1P = RE::ActorGet3D(a_actor, true);
 			CollectSceneObjects(root3P, attached);
 			if (root1P != root3P) {
 				CollectSceneObjects(root1P, attached);
@@ -335,7 +349,7 @@ namespace DynamicHelmetHair
 			return pruned;
 		}
 
-		bool ShouldKeepCulledAsHoodAccessory(RE::BSGeometry* a_geom, bool a_inHoodMode)
+		bool ShouldKeepCulledAsHoodAccessory(RE::NiTriBasedGeom* a_geom, bool a_inHoodMode)
 		{
 			return a_inHoodMode && a_geom && !HairSolver::HasHeadBone(a_geom);
 		}
@@ -353,7 +367,6 @@ namespace DynamicHelmetHair
 			a_track.retryAttempts = 0;
 		}
 
-		// Returns the number of polls already made if a wait was running, so callers can log the outcome.
 		std::uint32_t CancelHairAttachWait(ActorTrackState& a_track) noexcept
 		{
 			const std::uint32_t polls = a_track.hairWaitActive ? a_track.hairWaitPolls : 0;
@@ -363,8 +376,6 @@ namespace DynamicHelmetHair
 			return polls;
 		}
 
-		// Starts a wait for this headgear; returns false if one is already running for it, so polling from
-		// the tick does not reset its own counter.
 		bool ArmHairAttachWait(ActorTrackState& a_track, RE::FormID a_headgearFormID) noexcept
 		{
 			if (a_track.hairWaitActive && a_track.hairWaitHeadgearFormID == a_headgearFormID) {
@@ -383,8 +394,7 @@ namespace DynamicHelmetHair
 			if (!a_actor || !a_headgear) {
 				return result;
 			}
-
-			const auto& biped = a_actor->GetBiped(false);
+			auto* biped = RE::ActorGetBiped(a_actor, false);
 			if (!biped) {
 				return result;
 			}
@@ -399,15 +409,15 @@ namespace DynamicHelmetHair
 				meshHash ^= a_val;
 				meshHash *= 0x100000001b3ULL;
 			};
-			const RE::NiAVObject* lastClone = nullptr;  // headgear in several slots can share one clone
+			const RE::NiAVObject* lastClone = nullptr;
 
-			for (std::uint32_t i = 0; i < RE::BIPED_OBJECTS::kEditorTotal; ++i) {
+			for (std::uint32_t i = 0; i < RE::BipedAnim::kEditorTotal; ++i) {
 				const auto& bipObj = biped->objects[i];
 				if (bipObj.item != a_headgear) {
 					continue;
 				}
 				auto*      clone = bipObj.partClone.get();
-				const bool visible = (clone != nullptr) && !clone->GetAppCulled();
+				const bool visible = (clone != nullptr) && !RE::GetAppCulled(clone);
 				if (visible) {
 					result.hasVisibleClone = true;
 				}
@@ -420,36 +430,32 @@ namespace DynamicHelmetHair
 					continue;
 				}
 				lastClone = clone;
-				RE::BSVisit::TraverseScenegraphGeometries(clone, [&](RE::BSGeometry* a_geom) {
-					const auto* skinInst = a_geom ? a_geom->GetGeometryRuntimeData().skinInstance.get() : nullptr;
-					const auto* skinPart = skinInst ? skinInst->skinPartition.get() : nullptr;
-					const auto* parts = skinPart ? skinPart->partitions.data() : nullptr;
-					if (!parts) {
-						return RE::BSVisit::BSVisitControl::kContinue;
+				RE::TraverseScenegraphGeometries(clone, [&](RE::NiTriBasedGeom* a_geom) {
+					if (!a_geom) return;
+					const auto* gd = a_geom->m_spModelData;
+					const auto* skinInst = a_geom->m_spSkinInstance;
+					const auto* skinPart = skinInst ? skinInst->m_spSkinPartition : nullptr;
+					if (skinPart && skinPart->m_pkPartitions && skinPart->m_uiPartitions > 0) {
+						mixMesh(reinterpret_cast<std::uintptr_t>(skinPart));
+						const std::uint32_t numParts = (std::min)(skinPart->m_uiPartitions, 256u);
+						for (std::uint32_t p = 0; p < numParts; ++p) {
+							mixMesh(skinPart->m_pkPartitions[p].m_usTriangles);
+							mixMesh(skinPart->m_pkPartitions[p].m_usVertices);
+							result.triangles += skinPart->m_pkPartitions[p].m_usTriangles;
+						}
 					}
-					// The counts too: a new partition can get the address of a freed one.
-					mixMesh(reinterpret_cast<std::uintptr_t>(skinPart));
-					mixMesh(skinPart->vertexCount);
-					const std::uint32_t numParts = (std::min)(skinPart->numPartitions, 256u);
-					// A few vertices, to notice a helmet moved in place (Hair Positioner can move it along with the hair).
-					if (auto* td = numParts > 0 ? parts[0].buffData : nullptr; td && td->rawVertexData && skinPart->vertexCount > 0) {
-						auto                vertexDesc = td->vertexDesc;
-						const std::uint32_t stride = vertexDesc.GetSize();
-						const std::uint32_t lastVertex = skinPart->vertexCount - 1;
-						if (std::array<std::uint32_t, 3> position{}; stride >= sizeof(position)) {
-							for (const std::uint32_t v : { 0u, lastVertex / 2, lastVertex }) {
-								std::memcpy(position.data(), td->rawVertexData + static_cast<std::size_t>(v) * stride, sizeof(position));
-								for (const auto word : position) {
-									mixMesh(word);
-								}
+					if (gd && gd->m_pkVertex && gd->m_usVertices > 0) {
+						mixMesh(reinterpret_cast<std::uintptr_t>(gd));
+						mixMesh(gd->m_usVertices);
+						const std::uint32_t lastVertex = gd->m_usVertices - 1u;
+						for (const std::uint32_t v : { 0u, lastVertex / 2u, lastVertex }) {
+							std::array<std::uint32_t, 3> words{};
+							std::memcpy(words.data(), &gd->m_pkVertex[v], sizeof(words));
+							for (const auto w : words) {
+								mixMesh(w);
 							}
 						}
 					}
-					for (std::uint32_t p = 0; p < numParts; ++p) {
-						mixMesh(parts[p].triangles);
-						result.triangles += parts[p].triangles;
-					}
-					return RE::BSVisit::BSVisitControl::kContinue;
 				});
 			}
 
@@ -490,103 +496,48 @@ namespace DynamicHelmetHair
 			if (a_to.SameObjects(a_from)) {
 				logs::info(
 					"[Biped3DMonitor] Actor 0x{:08X} headgear mesh changed on the same objects ({} -> {} triangles) — refreshing",
-					a_actorID,
-					a_from.triangles,
-					a_to.triangles);
+					a_actorID, a_from.triangles, a_to.triangles);
 			} else {
 				logs::info(
 					"[Biped3DMonitor] Actor 0x{:08X} headgear 3D changed (0x{:016X} -> 0x{:016X}) — refreshing",
-					a_actorID,
-					a_from.hash,
-					a_to.hash);
+					a_actorID, a_from.hash, a_to.hash);
 			}
 		}
 
-		struct ArmorHeadClassification
+		bool HeadgearAppearanceReplaced(RE::Actor* a_actor, RE::TESObjectARMO* a_armor)
 		{
-			SlotMask                        armoMask;
-			SlotMask                        armaUnionMask;
-			SlotMask                        combinedMask;
-			std::vector<RE::TESObjectARMA*> matchingAddons;
-			bool                            hasAnyHeadSlot{ false };
-			bool                            hasHeadSlot{ false };
-			bool                            hasBodySlot{ false };
-			bool                            hasLongHairSlot{ false };
-			bool                            isWig{ false };
-			bool                            isForceShow{ false };
-			bool                            isPreHood{ false };
-			bool                            isExcludedHeadgear{ false };
-			bool                            isActiveHeadgear{ false };
-			bool                            isCirclet{ false };  // slot 42 only: vanilla leaves hair drawn under it
-		};
-
-		bool HeadgearAppearanceReplaced(RE::Actor* actor, RE::TESObjectARMO* armor)
-		{
-			if (!actor || !armor) return false;
-			const auto& biped = actor->GetBiped(false);
-			if (!biped) return false;
-			return Compatibility::AppearanceReplaced(biped->objects, armor,
-				[armor](const RE::TESObjectARMA* addon) {
-					return std::find(armor->armorAddons.begin(), armor->armorAddons.end(), addon) != armor->armorAddons.end();
-				});
-		}
-
-		struct CurrentHeadgearState
-		{
-			bool                            hasHiddenHairHeadgear{ false };
-			RE::TESObjectARMO*              activeHeadgear{ nullptr };
-			RE::TESObjectARMO*              circlet{ nullptr };  // set only when iCircletMode is not 0
-			bool                            isPreHood{ false };
-			bool                            isForceOpen{ false };
-			bool                            hasBodySlot{ false };
-			std::vector<RE::TESObjectARMO*> wornHeadArmors;
-			std::vector<RE::TESObjectARMO*> wornWigArmors;
-		};
-
-		// The armor the hair fit is tracked under: the helmet or hood, else a circlet worn on its own.
-		RE::TESObjectARMO* FitGearOf(const CurrentHeadgearState& a_state) noexcept
-		{
-			return a_state.activeHeadgear ? a_state.activeHeadgear : a_state.circlet;
-		}
-
-		const char* SafeStr(const char* a_str)
-		{
-			return (a_str && a_str[0] != '\0') ? a_str : "<unnamed>";
-		}
-
-		bool ContainsCaseInsensitive(std::string_view a_haystack, std::string_view a_needle)
-		{
-			if (a_needle.empty() || a_haystack.size() < a_needle.size()) {
+			if (!a_actor || !a_armor) {
 				return false;
 			}
-			const auto it = std::search(
-				a_haystack.begin(),
-				a_haystack.end(),
-				a_needle.begin(),
-				a_needle.end(),
-				[](char a_c1, char a_c2) {
-					return std::tolower(static_cast<unsigned char>(a_c1)) ==
-					       std::tolower(static_cast<unsigned char>(a_c2));
+			auto* biped = RE::ActorGetBiped(a_actor, false);
+			if (!biped) {
+				return false;
+			}
+			return Compatibility::AppearanceReplaced(
+				biped->objects,
+				a_armor,
+				[a_armor](const RE::TESObjectARMA* a_addon) {
+					for (const auto* owned : a_armor->armorAddons) {
+						if (owned == a_addon) {
+							return true;
+						}
+					}
+					return false;
 				});
-			return it != a_haystack.end();
 		}
 
-		bool HasHairDismemberSlot(RE::BSGeometry* a_geom)
+		bool HasHairDismemberSlot(RE::NiTriBasedGeom* a_geom)
 		{
 			if (!a_geom) {
 				return false;
 			}
-			auto* skinInst = a_geom->GetGeometryRuntimeData().skinInstance.get();
-			auto* dismember = netimmerse_cast<RE::BSDismemberSkinInstance*>(skinInst);
-			if (!dismember) {
+			auto* dismember = RE::AsBSDismemberSkinInstance(a_geom->m_spSkinInstance);
+			if (!dismember || !dismember->partitions ||
+			    dismember->numPartitions == 0 || dismember->numPartitions >= 256) {
 				return false;
 			}
-			const auto& rd = dismember->GetRuntimeData();
-			if (!rd.partitions || rd.numPartitions <= 0 || rd.numPartitions >= 256) {
-				return false;
-			}
-			for (std::int32_t i = 0; i < rd.numPartitions; ++i) {
-				const std::uint16_t slot = rd.partitions[i].slot;
+			for (std::uint32_t i = 0; i < dismember->numPartitions; ++i) {
+				const std::uint16_t slot = dismember->partitions[i].slot;
 				if (slot == 31 || slot == 41 || slot == 131 || slot == 141) {
 					return true;
 				}
@@ -594,31 +545,27 @@ namespace DynamicHelmetHair
 			return false;
 		}
 
-		std::string FormatDismemberSlots(RE::BSGeometry* a_geom)
+		std::string FormatDismemberSlots(RE::NiTriBasedGeom* a_geom)
 		{
 			if (!a_geom) {
 				return "none";
 			}
-			auto* skinInst = a_geom->GetGeometryRuntimeData().skinInstance.get();
-			auto* dismember = netimmerse_cast<RE::BSDismemberSkinInstance*>(skinInst);
-			if (!dismember) {
-				return "none";
-			}
-			const auto& rd = dismember->GetRuntimeData();
-			if (!rd.partitions || rd.numPartitions <= 0 || rd.numPartitions >= 256) {
+			auto* dismember = RE::AsBSDismemberSkinInstance(a_geom->m_spSkinInstance);
+			if (!dismember || !dismember->partitions ||
+			    dismember->numPartitions == 0 || dismember->numPartitions >= 256) {
 				return "none";
 			}
 			std::string out;
-			for (std::int32_t i = 0; i < rd.numPartitions; ++i) {
+			for (std::uint32_t i = 0; i < dismember->numPartitions; ++i) {
 				if (i > 0) {
 					out += ", ";
 				}
-				out += std::format("{}(vis={})", rd.partitions[i].slot, rd.partitions[i].visible ? 1 : 0);
+				out += std::format("{}(vis={})", dismember->partitions[i].slot, dismember->partitions[i].visible ? 1 : 0);
 			}
 			return out;
 		}
 
-		std::string FormatExtraDataNames(const RE::NiObjectNET* a_obj, bool* a_outHasHdt = nullptr)
+		std::string FormatExtraDataNames(const RE::NiAVObject* a_obj, bool* a_outHasHdt = nullptr)
 		{
 			if (a_outHasHdt) {
 				*a_outHasHdt = false;
@@ -626,25 +573,26 @@ namespace DynamicHelmetHair
 			if (!a_obj) {
 				return "none";
 			}
-			const std::uint16_t count = a_obj->GetExtraDataSize();
+			const std::uint16_t count = (a_obj->m_extraData ? a_obj->m_extraDataLen : std::uint16_t{ 0 });
 			if (count == 0) {
 				return "none";
 			}
 			std::string out;
 			for (std::uint16_t i = 0; i < count; ++i) {
-				auto* ed = a_obj->GetExtraDataAt(i);
+				auto* ed = (a_obj->m_extraData && i < a_obj->m_extraDataLen ? a_obj->m_extraData[i] : nullptr);
 				if (!ed) {
 					continue;
 				}
 				if (!out.empty()) {
 					out += ", ";
 				}
-				const char* edName = SafeStr(ed->GetName().c_str());
+				const char* edName = SafeStr(ed->GetName());
 				if (a_outHasHdt && ContainsCaseInsensitive(edName, "HDT")) {
 					*a_outHasHdt = true;
 				}
-				if (auto* strEd = netimmerse_cast<RE::NiStringExtraData*>(ed)) {
-					const char* val = (strEd->value && strEd->value[0] != '\0') ? strEd->value : "<empty>";
+				if (RE::IsNiKindOf(ed->GetRTTI(), reinterpret_cast<const RE::NiRTTI*>(RE::NiRTTIAddr::NiStringExtraData))) {
+					const auto* strEd = static_cast<const RE::NiStringExtraData*>(ed);
+					const char* val = (strEd->m_pString && strEd->m_pString[0] != '\0') ? strEd->m_pString : "<empty>";
 					if (a_outHasHdt && ContainsCaseInsensitive(val, "HDT")) {
 						*a_outHasHdt = true;
 					}
@@ -658,55 +606,36 @@ namespace DynamicHelmetHair
 
 		bool IsTrackedPauseMenu(const RE::BSFixedString& a_menuName) noexcept
 		{
-			return a_menuName == RE::InventoryMenu::MENU_NAME ||
-			       a_menuName == RE::Console::MENU_NAME ||
-			       a_menuName == RE::FavoritesMenu::MENU_NAME ||
-			       a_menuName == RE::TweenMenu::MENU_NAME ||
-			       a_menuName == RE::ContainerMenu::MENU_NAME ||
-			       a_menuName == RE::BarterMenu::MENU_NAME ||
-			       a_menuName == RE::MagicMenu::MENU_NAME ||
-			       a_menuName == RE::RaceSexMenu::MENU_NAME;
+			const std::string_view sv = a_menuName.c_str() ? a_menuName.c_str() : "";
+			return sv == "InventoryMenu" ||
+			       sv == "Console" ||
+			       sv == "FavoritesMenu" ||
+			       sv == "TweenMenu" ||
+			       sv == "ContainerMenu" ||
+			       sv == "BarterMenu" ||
+			       sv == "MagicMenu" ||
+			       sv == "RaceSex Menu";
 		}
 
-		std::string FormatHeadSlots(SlotMask a_mask)
+		std::string FormatHeadSlots(std::uint32_t a_mask)
 		{
 			std::string result = "[";
 			bool        first = true;
-
-			auto appendIf = [&](Slot a_slot, const char* a_label) {
-				if (a_mask.any(a_slot)) {
-					if (!first) {
-						result += ", ";
-					}
+			auto appendIf = [&](std::uint32_t a_bit, const char* a_label) {
+				if ((a_mask & a_bit) != 0) {
+					if (!first) result += ", ";
 					result += a_label;
 					first = false;
 				}
 			};
-
-			appendIf(Slot::kHead, "kHead(30)");
-			appendIf(Slot::kHair, "kHair(31)");
-			appendIf(Slot::kBody, "kBody(32)");
-			appendIf(Slot::kLongHair, "kLongHair(41)");
-			appendIf(Slot::kCirclet, "kCirclet(42)");
-
-			if (first) {
-				result += "none";
-			}
-			result += std::format("] (mask=0x{:08X})", a_mask.underlying());
+			appendIf(kSlotHead, "kHead(30)");
+			appendIf(kSlotHair, "kHair(31)");
+			appendIf(kSlotBody, "kBody(32)");
+			appendIf(kSlotLongHair, "kLongHair(41)");
+			appendIf(kSlotCirclet, "kCirclet(42)");
+			if (first) result += "none";
+			result += std::format("] (mask=0x{:08X})", a_mask);
 			return result;
-		}
-
-		bool HasAnySubstring(std::string_view a_text, std::span<const std::string_view> a_needles)
-		{
-			if (a_text.empty()) {
-				return false;
-			}
-			for (const auto needle : a_needles) {
-				if (ContainsCaseInsensitive(a_text, needle)) {
-					return true;
-				}
-			}
-			return false;
 		}
 
 		std::string_view GetArmorEditorID(const RE::TESObjectARMO* a_armor)
@@ -717,19 +646,8 @@ namespace DynamicHelmetHair
 			if (const char* rawEdid = a_armor->GetFormEditorID(); rawEdid && rawEdid[0] != '\0') {
 				return rawEdid;
 			}
-
-			using GetFormEditorIDFn = const char* (*)(std::uint32_t);
-			static const auto po3GetFormEditorID = []() -> GetFormEditorIDFn {
-				if (const HMODULE mod = ::GetModuleHandleA("po3_Tweaks")) {
-					return reinterpret_cast<GetFormEditorIDFn>(::GetProcAddress(mod, "GetFormEditorID"));
-				}
-				return nullptr;
-			}();
-
-			if (po3GetFormEditorID) {
-				if (const char* po3Edid = po3GetFormEditorID(a_armor->GetFormID()); po3Edid && po3Edid[0] != '\0') {
-					return po3Edid;
-				}
+			if (const char* po3Edid = Po3Tweaks::GetFormEditorID(a_armor->GetFormID()); po3Edid && po3Edid[0] != '\0') {
+				return po3Edid;
 			}
 			return {};
 		}
@@ -740,7 +658,7 @@ namespace DynamicHelmetHair
 				return false;
 			}
 
-			const char*            rawName = a_armor->GetName();
+			const char*            rawName = a_armor->fullName.GetFullName();
 			const std::string_view name = rawName ? rawName : "";
 			const std::string_view edid = GetArmorEditorID(a_armor);
 
@@ -758,13 +676,9 @@ namespace DynamicHelmetHair
 				return Settings::MatchesCustomWigToken(a_text);
 			};
 
-			const std::uint32_t numKw = a_armor->GetNumKeywords();
-			for (std::uint32_t i = 0; i < numKw; ++i) {
-				const auto kw = a_armor->GetKeywordAt(i);
-				if (kw && *kw && !(*kw)->formEditorID.empty()) {
-					if (matchesWigText((*kw)->formEditorID.c_str())) {
-						return true;
-					}
+			for (const auto* kw : a_armor->GetKeywords()) {
+				if (kw && !kw->formEditorID.empty() && matchesWigText(kw->formEditorID.c_str())) {
+					return true;
 				}
 			}
 
@@ -776,8 +690,8 @@ namespace DynamicHelmetHair
 				if (!arma || (a_race && !arma->IsValidRace(a_race))) {
 					continue;
 				}
-				const char* mPath = arma->bipedModels[RE::SEXES::kMale].GetModel();
-				const char* fPath = arma->bipedModels[RE::SEXES::kFemale].GetModel();
+				const char* mPath = RE::GetARMABipedModelPath(arma, false);
+				const char* fPath = RE::GetARMABipedModelPath(arma, true);
 				if ((mPath && matchesWigText(mPath)) || (fPath && matchesWigText(fPath))) {
 					return true;
 				}
@@ -786,6 +700,24 @@ namespace DynamicHelmetHair
 			return false;
 		}
 
+		struct ArmorHeadClassification
+		{
+			std::uint32_t                   armoMask{ 0 };
+			std::uint32_t                   armaUnionMask{ 0 };
+			std::uint32_t                   combinedMask{ 0 };
+			std::vector<RE::TESObjectARMA*> matchingAddons;
+			bool                            hasAnyHeadSlot{ false };
+			bool                            hasHeadSlot{ false };
+			bool                            hasBodySlot{ false };
+			bool                            hasLongHairSlot{ false };
+			bool                            isWig{ false };
+			bool                            isForceShow{ false };
+			bool                            isPreHood{ false };
+			bool                            isExcludedHeadgear{ false };
+			bool                            isActiveHeadgear{ false };
+			bool                            isCirclet{ false };  // slot 42 only: vanilla leaves hair drawn under it
+		};
+
 		ArmorHeadClassification ClassifyArmorHeadSlots(const RE::TESObjectARMO* a_armor, RE::TESRace* a_race)
 		{
 			ArmorHeadClassification info;
@@ -793,30 +725,26 @@ namespace DynamicHelmetHair
 				return info;
 			}
 
-			info.armoMask = a_armor->GetSlotMask();
+			info.armoMask = static_cast<std::uint32_t>(a_armor->bipedModel.bipedObjectSlots);
 			for (auto* arma : a_armor->armorAddons) {
 				if (arma && (!a_race || arma->IsValidRace(a_race))) {
 					info.matchingAddons.push_back(arma);
-					info.armaUnionMask.set(arma->GetSlotMask().get());
+					info.armaUnionMask |= RE::GetARMASlotMask(arma);
 				}
 			}
 
-			info.combinedMask = info.armoMask;
-			info.combinedMask.set(info.armaUnionMask.get());
-
-			info.hasAnyHeadSlot = (info.combinedMask.underlying() & kHeadSlotMaskBits) != 0;
-			info.hasHeadSlot = info.combinedMask.any(Slot::kHead);
-			info.hasBodySlot = info.combinedMask.any(Slot::kBody);
-			info.hasLongHairSlot = info.combinedMask.any(Slot::kLongHair);
+			info.combinedMask = info.armoMask | info.armaUnionMask;
+			info.hasAnyHeadSlot = (info.combinedMask & kHeadSlotMaskBits) != 0;
+			info.hasHeadSlot = (info.combinedMask & kSlotHead) != 0;
+			info.hasBodySlot = (info.combinedMask & kSlotBody) != 0;
+			info.hasLongHairSlot = (info.combinedMask & kSlotLongHair) != 0;
 			info.isWig = IsWigArmor(a_armor, a_race);
 			if (info.isWig) {
 				return info;
 			}
 
-			const bool hasHairOrLongHair =
-				info.combinedMask.any(Slot::kHair) || info.hasLongHairSlot;
-
-			const char*            rawName = a_armor->GetName();
+			const bool hasHairOrLongHair = ((info.combinedMask & kSlotHair) != 0) || info.hasLongHairSlot;
+			const char*            rawName = a_armor->fullName.GetFullName();
 			const std::string_view name = rawName ? rawName : "";
 			const std::string_view edid = GetArmorEditorID(a_armor);
 
@@ -840,11 +768,9 @@ namespace DynamicHelmetHair
 						isPreHood = true;
 					} else {
 						for (const auto* arma : info.matchingAddons) {
-							if (!arma) {
-								continue;
-							}
-							const char* mPath = arma->bipedModels[RE::SEXES::kMale].GetModel();
-							const char* fPath = arma->bipedModels[RE::SEXES::kFemale].GetModel();
+							if (!arma) continue;
+							const char* mPath = RE::GetARMABipedModelPath(arma, false);
+							const char* fPath = RE::GetARMABipedModelPath(arma, true);
 							if ((mPath && HasAnySubstring(mPath, kHoodKeywords)) ||
 							    (fPath && HasAnySubstring(fPath, kHoodKeywords))) {
 								isPreHood = true;
@@ -861,8 +787,26 @@ namespace DynamicHelmetHair
 			info.isExcludedHeadgear = isHiddenBySlotOrForce || (isPreHood && hoodMode == 0);
 			info.isActiveHeadgear = !info.isExcludedHeadgear && hasHairOrLongHair;
 			info.isCirclet = !isForceHide && !hasHairOrLongHair && !info.hasHeadSlot && !info.hasBodySlot &&
-			                 info.combinedMask.any(Slot::kCirclet);
+			                 ((info.combinedMask & kSlotCirclet) != 0u);
 			return info;
+		}
+
+		struct CurrentHeadgearState
+		{
+			bool                            hasHiddenHairHeadgear{ false };
+			RE::TESObjectARMO*              activeHeadgear{ nullptr };
+			RE::TESObjectARMO*              circlet{ nullptr };  // set only when iCircletMode is not 0
+			bool                            isPreHood{ false };
+			bool                            isForceOpen{ false };
+			bool                            hasBodySlot{ false };
+			std::vector<RE::TESObjectARMO*> wornHeadArmors;
+			std::vector<RE::TESObjectARMO*> wornWigArmors;
+		};
+
+		// The armor the hair fit is tracked under: the helmet or hood, else a circlet worn on its own.
+		RE::TESObjectARMO* FitGearOf(const CurrentHeadgearState& a_state) noexcept
+		{
+			return a_state.activeHeadgear ? a_state.activeHeadgear : a_state.circlet;
 		}
 
 		CurrentHeadgearState FindCurrentHeadgearState(RE::Actor* a_actor)
@@ -876,15 +820,12 @@ namespace DynamicHelmetHair
 			std::unordered_set<const RE::TESObjectARMO*> seen;
 			const bool                                   fitCirclets = Settings::GetCircletMode() != 0;
 
-			constexpr std::array<Slot, 4> kHeadSlots{
-				Slot::kHead,
-				Slot::kHair,
-				Slot::kLongHair,
-				Slot::kCirclet
+			constexpr std::array<std::uint32_t, 4> kHeadBipSlots{
+				kBipIdxHead, kBipIdxHair, kBipIdxLongHair, kBipIdxCirclet
 			};
 
-			for (const auto slot : kHeadSlots) {
-				auto* worn = a_actor->GetWornArmor(slot);
+			for (const auto bipIdx : kHeadBipSlots) {
+				auto* worn = RE::ActorGetWornArmorBySlotIndex(a_actor, bipIdx);
 				if (!worn || !seen.insert(worn).second) {
 					continue;
 				}
@@ -898,6 +839,18 @@ namespace DynamicHelmetHair
 				state.wornHeadArmors.push_back(worn);
 				if (cls.isExcludedHeadgear) {
 					state.hasHiddenHairHeadgear = true;
+					if (Settings::IsDebugLogging()) {
+						const char*            rawName = worn->fullName.GetFullName();
+						const std::string_view edid = GetArmorEditorID(worn);
+						logs::info(
+							"  [HeadgearHidden] actor=0x{:08X} blocking armor='{}' (0x{:08X}, edid='{}', armoMask=0x{:08X}, armaMask=0x{:08X})",
+							a_actor->GetFormID(),
+							SafeStr(rawName),
+							worn->GetFormID(),
+							edid.empty() ? "<none>" : edid,
+							cls.armoMask,
+							cls.armaUnionMask);
+					}
 				} else if (cls.isActiveHeadgear && !state.activeHeadgear) {
 					state.activeHeadgear = worn;
 					state.isPreHood = cls.isPreHood;
@@ -909,14 +862,14 @@ namespace DynamicHelmetHair
 				}
 			}
 
-			if (const auto& biped = a_actor->GetBiped(false)) {
-				for (std::uint32_t i = 0; i < RE::BIPED_OBJECTS::kEditorTotal; ++i) {
+			if (auto* biped = RE::ActorGetBiped(a_actor, false)) {
+				for (std::uint32_t i = 0; i < RE::BipedAnim::kEditorTotal; ++i) {
 					auto* item = biped->objects[i].item;
-					if (!item) {
+					if (!item || !item->Is(RE::FormType::Armor)) {
 						continue;
 					}
-					auto* armo = item->As<RE::TESObjectARMO>();
-					if (!armo || seen.contains(armo)) {
+					auto* armo = static_cast<RE::TESObjectARMO*>(item);
+					if (seen.contains(armo)) {
 						continue;
 					}
 					if (IsWigArmor(armo, race)) {
@@ -931,11 +884,31 @@ namespace DynamicHelmetHair
 
 		struct HairDiscoveryResult
 		{
-			std::vector<RE::BSGeometry*>        allGeoms;
-			std::vector<RE::BSDynamicTriShape*> dynamicShapes;
-			std::vector<RE::BSGeometry*>        staticGeoms;
-			std::uint32_t                       skippedProxies{ 0 };
+			std::vector<RE::NiTriBasedGeom*> allGeoms;
+			std::uint32_t                    skippedProxies{ 0 };
 		};
+
+		std::mutex                     g_hairZeroDiagMutex;
+		std::unordered_set<RE::FormID> g_hairZeroDiagLogged;
+
+		std::string ToLowerAscii(std::string_view a_sv)
+		{
+			std::string out;
+			out.reserve(a_sv.size());
+			for (unsigned char c : a_sv) {
+				out.push_back(static_cast<char>(std::tolower(c)));
+			}
+			return out;
+		}
+
+		bool IsLikelyNonHairFacePartName(std::string_view a_name)
+		{
+			constexpr std::array<std::string_view, 12> kNonHairTokens{
+				"head", "face", "eye", "brow", "mouth", "teeth", "tongue",
+				"scar", "beard", "mustache", "lash", "neck"
+			};
+			return HasAnySubstring(a_name, kNonHairTokens);
+		}
 
 		HairDiscoveryResult CollectActorHairGeometries(
 			RE::Actor*                             a_actor,
@@ -943,60 +916,50 @@ namespace DynamicHelmetHair
 			const std::vector<RE::TESObjectARMO*>& a_wornHeadArmors,
 			const std::vector<RE::TESObjectARMO*>& a_wornWigArmors)
 		{
-			HairDiscoveryResult                         result;
-			std::unordered_set<const RE::BSGeometry*>   seen;
-			std::unordered_set<std::string>             hairPartNames;
-			std::unordered_set<const RE::TESForm*>      wornArmorSet(a_wornHeadArmors.begin(), a_wornHeadArmors.end());
+			HairDiscoveryResult                           result;
+			std::unordered_set<const RE::NiTriBasedGeom*> seen;
+			std::unordered_set<std::string>               hairPartNames;
+			std::unordered_set<std::string>               hairPartNamesLower;
+			std::unordered_set<std::string>               nonHairPartNamesLower;
+			std::unordered_set<const RE::TESForm*>        wornArmorSet(a_wornHeadArmors.begin(), a_wornHeadArmors.end());
 
 			if (!a_actor) {
 				return result;
 			}
 
-			auto tryAddGeom = [&](RE::BSGeometry* a_geom) {
+			auto tryAddGeom = [&](RE::NiTriBasedGeom* a_geom) {
 				if (!a_geom || !seen.insert(a_geom).second) {
 					return;
 				}
 				if (HairSolver::IsCollisionProxyGeometry(a_geom)) {
 					++result.skippedProxies;
 					if (Settings::IsDebugLogging()) {
-						logs::info(
-							"  [HairDiscovery] Skipping collision proxy '{}' (shaderProp={})",
-							SafeStr(a_geom->name.c_str()),
-							a_geom->GetGeometryRuntimeData().shaderProperty.get() != nullptr);
+						logs::info("  [HairDiscovery] Skipping collision proxy '{}'", SafeStr(RE::GetNiName(a_geom)));
 					}
 					return;
 				}
-
 				result.allGeoms.push_back(a_geom);
-				if (auto* dyn = a_geom->AsDynamicTriShape()) {
-					result.dynamicShapes.push_back(dyn);
-				} else {
-					result.staticGeoms.push_back(a_geom);
-				}
 			};
 
-			const auto& curBiped = a_actor->GetCurrentBiped();
-			const auto& thirdBiped = a_actor->GetBiped(false);
+			auto* curBiped = RE::ActorGetCurrentBiped(a_actor);
+			auto* thirdBiped = RE::ActorGetBiped(a_actor, false);
 
 			if (!a_wornWigArmors.empty()) {
 				std::unordered_set<const RE::TESForm*> wornWigSet(a_wornWigArmors.begin(), a_wornWigArmors.end());
-				auto                                   scanWigBiped = [&](const RE::BSTSmartPointer<RE::BipedAnim>& a_biped) {
-					if (!a_biped) {
-						return;
-					}
-					for (std::uint32_t i = 0; i < RE::BIPED_OBJECTS::kEditorTotal; ++i) {
+				auto scanWigBiped = [&](RE::BipedAnim* a_biped) {
+					if (!a_biped) return;
+					for (std::uint32_t i = 0; i < RE::BipedAnim::kEditorTotal; ++i) {
 						const auto& bipObj = a_biped->objects[i];
 						if (!bipObj.partClone || !bipObj.item || !wornWigSet.contains(bipObj.item)) {
 							continue;
 						}
-						RE::BSVisit::TraverseScenegraphGeometries(bipObj.partClone.get(), [&](RE::BSGeometry* a_geom) {
+						RE::TraverseScenegraphGeometries(bipObj.partClone.get(), [&](RE::NiTriBasedGeom* a_geom) {
 							tryAddGeom(a_geom);
-							return RE::BSVisit::BSVisitControl::kContinue;
 						});
 					}
 				};
 				scanWigBiped(curBiped);
-				if (thirdBiped.get() != curBiped.get()) {
+				if (thirdBiped != curBiped) {
 					scanWigBiped(thirdBiped);
 				}
 				if (!result.allGeoms.empty()) {
@@ -1004,109 +967,188 @@ namespace DynamicHelmetHair
 				}
 			}
 
-			auto addPartAndExtras = [&](RE::BGSHeadPart* a_part) {
-				if (!a_part) {
-					return;
-				}
-				if (!a_part->formEditorID.empty()) {
-					hairPartNames.emplace(a_part->formEditorID.c_str());
-				}
-				for (auto* extra : a_part->extraParts) {
-					if (extra && !extra->formEditorID.empty()) {
-						hairPartNames.emplace(extra->formEditorID.c_str());
+			auto addPartNameSet = [](RE::BGSHeadPart* a_part, std::unordered_set<std::string>& a_raw, std::unordered_set<std::string>& a_lower) {
+				auto record = [&](const char* a_s) {
+					if (a_s && a_s[0] != '\0') {
+						a_raw.emplace(a_s);
+						a_lower.emplace(ToLowerAscii(a_s));
 					}
+				};
+				if (!a_part) return;
+				record(a_part->partName.c_str());
+				record(a_part->GetFormEditorID());
+				for (auto* extra : a_part->extraParts) {
+					if (!extra) continue;
+					record(extra->partName.c_str());
+					record(extra->GetFormEditorID());
+				}
+			};
+
+			std::unordered_set<std::string> nonHairRawUnused;
+			auto registerHeadPart = [&](RE::BGSHeadPart* a_part) {
+				if (!a_part) return;
+				if (a_part->type == RE::BGSHeadPart::kHair) {
+					addPartNameSet(a_part, hairPartNames, hairPartNamesLower);
+				} else {
+					addPartNameSet(a_part, nonHairRawUnused, nonHairPartNamesLower);
 				}
 			};
 
 			if (auto* npc = a_actor->GetActorBase()) {
-				addPartAndExtras(npc->GetCurrentHeadPartByType(RE::BGSHeadPart::HeadPartType::kHair));
-				addPartAndExtras(npc->GetHeadPartByType(RE::BGSHeadPart::HeadPartType::kHair));
-
-				if (npc->headParts && npc->numHeadParts > 0) {
-					const int count = static_cast<int>(npc->numHeadParts);
-					for (int i = 0; i < count; ++i) {
-						auto* part = npc->headParts[i];
-						if (part && part->type == RE::BGSHeadPart::HeadPartType::kHair) {
-							addPartAndExtras(part);
-						}
+				std::uint8_t numHeadParts = 0;
+				if (auto** headParts = RE::GetNPCHeadParts(npc, numHeadParts)) {
+					for (std::uint8_t i = 0; i < numHeadParts; ++i) {
+						registerHeadPart(headParts[i]);
 					}
 				}
-
-				if (npc->HasOverlays()) {
-					auto*               overlays = npc->GetBaseOverlays();
-					const std::uint32_t overlayCount = npc->GetNumBaseOverlays();
+				if (RE::NPCHasOverlays(npc)) {
+					auto**              overlays = RE::NPCGetBaseOverlays(npc);
+					const std::uint32_t overlayCount = RE::NPCGetNumBaseOverlays(npc);
 					if (overlays) {
 						for (std::uint32_t i = 0; i < overlayCount; ++i) {
-							auto* part = overlays[i];
-							if (part && part->type == RE::BGSHeadPart::HeadPartType::kHair) {
-								addPartAndExtras(part);
-							}
+							registerHeadPart(overlays[i]);
 						}
 					}
 				}
 			}
 
-			// Source A: Entire subtree of BSFaceGenNiNodeSkinned
+			auto matchesHairNameOrAncestor = [&](RE::NiTriBasedGeom* a_geom, RE::NiAVObject* a_stopAt) -> bool {
+				for (const RE::NiAVObject* cur = a_geom; cur && cur != a_stopAt; cur = cur->m_parent) {
+					if (cur->m_name && cur->m_name[0] != '\0') {
+						if (hairPartNamesLower.contains(ToLowerAscii(cur->m_name))) {
+							return true;
+						}
+					}
+				}
+				return false;
+			};
+
+			// Source A: BSFaceGenNiNodeSkinned subtree
 			if (a_faceNode) {
 				for (const auto& partName : hairPartNames) {
-					if (auto* obj = a_faceNode->GetObjectByName(partName)) {
-						if (auto* geom = obj->AsGeometry()) {
+					if (auto* obj = RE::FindNiObjectByName(a_faceNode, partName.c_str())) {
+						if (auto* geom = RE::AsTriBasedGeom(obj)) {
 							tryAddGeom(geom);
-						} else if (auto* node = obj->AsNode()) {
-							RE::BSVisit::TraverseScenegraphGeometries(node, [&](RE::BSGeometry* a_geom) {
+						} else if (auto* node = RE::AsNiNode(obj)) {
+							RE::TraverseScenegraphGeometries(node, [&](RE::NiTriBasedGeom* a_geom) {
 								tryAddGeom(a_geom);
-								return RE::BSVisit::BSVisitControl::kContinue;
 							});
 						}
 					}
 				}
 
-				RE::BSVisit::TraverseScenegraphGeometries(a_faceNode, [&](RE::BSGeometry* a_geom) {
-					if (!a_geom || seen.contains(a_geom)) {
-						return RE::BSVisit::BSVisitControl::kContinue;
-					}
-					const std::string gName = SafeStr(a_geom->name.c_str());
-					if (HasHairDismemberSlot(a_geom) || hairPartNames.contains(gName)) {
+				RE::TraverseScenegraphGeometries(a_faceNode, [&](RE::NiTriBasedGeom* a_geom) {
+					if (!a_geom || seen.contains(a_geom)) return;
+					if (HasHairDismemberSlot(a_geom) || matchesHairNameOrAncestor(a_geom, a_faceNode)) {
 						tryAddGeom(a_geom);
 					}
-					return RE::BSVisit::BSVisitControl::kContinue;
 				});
+
+				// Fallback for modded BGSHeadPart::kHair meshes without BSDismemberSkinInstance
+				// or whose NiTriShape name differs from BGSHeadPart::partName.
+				if (result.allGeoms.empty()) {
+					RE::TraverseScenegraphGeometries(a_faceNode, [&](RE::NiTriBasedGeom* a_geom) {
+						if (!a_geom || seen.contains(a_geom)) return;
+						const std::string gLower = ToLowerAscii(SafeStr(RE::GetNiName(a_geom)));
+						if (nonHairPartNamesLower.contains(gLower)) {
+							return;
+						}
+						bool hasHairToken = ContainsCaseInsensitive(gLower, "hair");
+						bool ancestorIsNonHair = false;
+						for (const RE::NiAVObject* cur = a_geom->m_parent; cur && cur != a_faceNode; cur = cur->m_parent) {
+							if (cur->m_name && cur->m_name[0] != '\0') {
+								const std::string pLower = ToLowerAscii(cur->m_name);
+								if (nonHairPartNamesLower.contains(pLower)) {
+									ancestorIsNonHair = true;
+									break;
+								}
+								if (ContainsCaseInsensitive(pLower, "hair")) {
+									hasHairToken = true;
+								}
+							}
+						}
+						if (ancestorIsNonHair) {
+							return;
+						}
+						if (hasHairToken || (!hairPartNamesLower.empty() && !IsLikelyNonHairFacePartName(gLower))) {
+							tryAddGeom(a_geom);
+						}
+					});
+				}
 			}
 
 			// Source B: BipedAnim kHair(1) and kLongHair(11) slots (excluding worn headgear armor)
-			auto scanBiped = [&](const RE::BSTSmartPointer<RE::BipedAnim>& a_biped) {
-				if (!a_biped) {
-					return;
-				}
-				constexpr std::array<RE::BIPED_OBJECT, 2> kHairBipSlots{
-					RE::BIPED_OBJECTS::kHair,
-					RE::BIPED_OBJECTS::kLongHair
-				};
+			auto scanBiped = [&](RE::BipedAnim* a_biped) {
+				if (!a_biped) return;
+				constexpr std::array<std::uint32_t, 2> kHairBipSlots{ kBipIdxHair, kBipIdxLongHair };
 				for (const auto bipIdx : kHairBipSlots) {
 					const auto& bipObj = a_biped->objects[bipIdx];
-					if (!bipObj.partClone) {
-						continue;
-					}
-					if (bipObj.item && wornArmorSet.contains(bipObj.item)) {
-						continue;
-					}
+					if (!bipObj.partClone) continue;
+					if (bipObj.item && wornArmorSet.contains(bipObj.item)) continue;
 
-					RE::BSVisit::TraverseScenegraphGeometries(bipObj.partClone.get(), [&](RE::BSGeometry* a_geom) {
-						if (!a_geom || seen.contains(a_geom)) {
-							return RE::BSVisit::BSVisitControl::kContinue;
-						}
-						const std::string gName = SafeStr(a_geom->name.c_str());
-						if (HasHairDismemberSlot(a_geom) || !bipObj.item || hairPartNames.contains(gName)) {
+					RE::TraverseScenegraphGeometries(bipObj.partClone.get(), [&](RE::NiTriBasedGeom* a_geom) {
+						if (!a_geom || seen.contains(a_geom)) return;
+						if (HasHairDismemberSlot(a_geom) || !bipObj.item || matchesHairNameOrAncestor(a_geom, nullptr)) {
 							tryAddGeom(a_geom);
 						}
-						return RE::BSVisit::BSVisitControl::kContinue;
 					});
 				}
 			};
 
 			scanBiped(curBiped);
-			if (thirdBiped.get() != curBiped.get()) {
+			if (thirdBiped != curBiped) {
 				scanBiped(thirdBiped);
+			}
+
+			// One-time-per-actor diagnostic dump when bDebugLogging=true and hairGeoms==0 with a valid faceNode
+			if (result.allGeoms.empty() && a_faceNode && Settings::IsDebugLogging()) {
+				bool shouldLog = false;
+				{
+					std::scoped_lock lock(g_hairZeroDiagMutex);
+					shouldLog = g_hairZeroDiagLogged.insert(a_actor->GetFormID()).second;
+				}
+				if (shouldLog) {
+					std::string partsStr;
+					for (const auto& pn : hairPartNames) {
+						if (!partsStr.empty()) partsStr += ", ";
+						partsStr += pn;
+					}
+					std::string childrenStr;
+					if (a_faceNode->m_children.m_data && a_faceNode->m_children.m_arrayBufLen > 0) {
+						for (std::uint16_t i = 0; i < a_faceNode->m_children.m_arrayBufLen; ++i) {
+							if (auto* child = a_faceNode->m_children.m_data[i]) {
+								if (!childrenStr.empty()) childrenStr += ", ";
+								const auto* rtti = child->GetRTTI();
+								childrenStr += std::format("'{}'[{}]", SafeStr(RE::GetNiName(child)), rtti ? SafeStr(RE::GetRTTIName(rtti)) : "null");
+							}
+						}
+					}
+					std::string wigStr;
+					for (auto* wig : a_wornWigArmors) {
+						if (!wig) continue;
+						bool hasClone = false;
+						auto checkClone = [&](RE::BipedAnim* a_b) {
+							if (!a_b) return;
+							for (std::uint32_t i = 0; i < RE::BipedAnim::kEditorTotal; ++i) {
+								if (a_b->objects[i].item == wig && a_b->objects[i].partClone) {
+									hasClone = true;
+									return;
+								}
+							}
+						};
+						checkClone(curBiped);
+						if (!hasClone && thirdBiped != curBiped) checkClone(thirdBiped);
+						if (!wigStr.empty()) wigStr += ", ";
+						wigStr += std::format("0x{:08X}(partClone={})", wig->GetFormID(), hasClone);
+					}
+					logs::info(
+						"  [HairZeroDiag] actor=0x{:08X}: hairPartNames=[{}], faceNodeChildren(cap={})=[{}], wigs=[{}]",
+						a_actor->GetFormID(),
+						partsStr.empty() ? "none" : partsStr,
+						a_faceNode->m_children.m_arrayBufLen,
+						childrenStr.empty() ? "none" : childrenStr,
+						wigStr.empty() ? "none" : wigStr);
+				}
 			}
 
 			return result;
@@ -1123,171 +1165,26 @@ namespace DynamicHelmetHair
 			if (Settings::IsFollowersOnly() && !a_actor->IsPlayerTeammate()) {
 				return false;
 			}
-			if (!a_actor->Get3D(false) || !a_actor->GetFaceNodeSkinned() || !a_actor->GetActorBase()) {
+			if (!RE::ActorGet3D(a_actor, false) || !RE::ActorGetFaceNodeSkinned(a_actor) || !a_actor->GetActorBase()) {
 				return false;
 			}
 			auto* race = a_actor->GetRace();
-			if (!race || !race->data.flags.any(RE::RACE_DATA::Flag::kFaceGenHead)) {
+			if (!race || (race->data.flags & kRaceFlagFaceGenHead) == 0) {
 				return false;
 			}
 			if (a_checkDistance && a_player) {
 				const float maxDist = Settings::GetMaxNPCDistance();
-				if ((a_actor->GetPosition() - a_player->GetPosition()).SqrLength() > maxDist * maxDist) {
+				if (RE::SqrLength(a_actor->GetPosition() - a_player->GetPosition()) > maxDist * maxDist) {
 					return false;
 				}
 			}
 			return true;
 		}
 
-		void DumpScenegraphRecursive(RE::NiAVObject* a_obj, int a_depth)
-		{
-			if (!a_obj || a_depth > 8) {
-				return;
-			}
-
-			const std::string indent(static_cast<std::size_t>(a_depth) * 2, ' ');
-			const auto*       rtti = a_obj->GetRTTI();
-			const char*       rttiName = rtti ? rtti->GetName() : "<null>";
-			const std::string extraStr = FormatExtraDataNames(a_obj);
-
-			if (auto* geom = a_obj->AsGeometry()) {
-				logs::info(
-					"    {}[{}] '{}' culled={} dyn={} tri={} shader={} dismember=[{}] extra=[{}]",
-					indent,
-					rttiName,
-					SafeStr(geom->name.c_str()),
-					geom->GetAppCulled(),
-					geom->AsDynamicTriShape() != nullptr,
-					geom->AsTriShape() != nullptr,
-					geom->GetGeometryRuntimeData().shaderProperty.get() != nullptr,
-					FormatDismemberSlots(geom),
-					extraStr);
-			} else {
-				logs::info(
-					"    {}[{}] '{}' culled={} extra=[{}]",
-					indent,
-					rttiName,
-					SafeStr(a_obj->name.c_str()),
-					a_obj->GetAppCulled(),
-					extraStr);
-			}
-
-			if (auto* node = a_obj->AsNode()) {
-				for (const auto& child : node->GetChildren()) {
-					if (child) {
-						DumpScenegraphRecursive(child.get(), a_depth + 1);
-					}
-				}
-			}
-		}
-
-		void DumpPlayerHairDiagnostics(RE::PlayerCharacter* a_player, RE::BSFaceGenNiNode* a_faceNode)
-		{
-			if (!a_player) {
-				return;
-			}
-
-			logs::info("  [HairDump] === Full Player Hair/Headgear Dump (hairGeoms=0) ===");
-
-			if (auto* npc = a_player->GetActorBase()) {
-				auto* curHair = npc->GetCurrentHeadPartByType(RE::BGSHeadPart::HeadPartType::kHair);
-				auto* baseHair = npc->GetHeadPartByType(RE::BGSHeadPart::HeadPartType::kHair);
-				logs::info(
-					"  [HairDump] TESNPC='{}' (0x{:08X}) curHair='{}' baseHair='{}' numHeadParts={}",
-					SafeStr(npc->GetName()),
-					npc->GetFormID(),
-					curHair ? SafeStr(curHair->formEditorID.c_str()) : "<null>",
-					baseHair ? SafeStr(baseHair->formEditorID.c_str()) : "<null>",
-					npc->numHeadParts);
-
-				if (npc->headParts && npc->numHeadParts > 0) {
-					const int count = static_cast<int>(npc->numHeadParts);
-					for (int i = 0; i < count; ++i) {
-						auto* part = npc->headParts[i];
-						if (!part) {
-							continue;
-						}
-						logs::info(
-							"    headPart[{}] type={} edid='{}' (0x{:08X}) isExtra={} model='{}' extraParts={}",
-							i,
-							static_cast<std::uint32_t>(part->type.get()),
-							SafeStr(part->formEditorID.c_str()),
-							part->GetFormID(),
-							part->IsExtraPart(),
-							SafeStr(part->GetModel()),
-							part->extraParts.size());
-						for (auto* ep : part->extraParts) {
-							if (ep) {
-								logs::info(
-									"      extraPart edid='{}' (0x{:08X}) model='{}'",
-									SafeStr(ep->formEditorID.c_str()),
-									ep->GetFormID(),
-									SafeStr(ep->GetModel()));
-							}
-						}
-					}
-				}
-			}
-
-			if (a_faceNode) {
-				logs::info("  [HairDump] BSFaceGenNiNodeSkinned subtree:");
-				DumpScenegraphRecursive(a_faceNode, 0);
-			} else {
-				logs::info("  [HairDump] BSFaceGenNiNodeSkinned = <null>");
-			}
-
-			const auto& biped = a_player->GetCurrentBiped();
-			if (biped) {
-				logs::info("  [HairDump] BipedAnim head slots:");
-				constexpr std::array<std::pair<RE::BIPED_OBJECT, const char*>, 4> kHeadBip{ {
-					{ RE::BIPED_OBJECTS::kHead, "kHead(0)" },
-					{ RE::BIPED_OBJECTS::kHair, "kHair(1)" },
-					{ RE::BIPED_OBJECTS::kLongHair, "kLongHair(11)" },
-					{ RE::BIPED_OBJECTS::kCirclet, "kCirclet(12)" }
-				} };
-				for (const auto& [idx, label] : kHeadBip) {
-					const auto& obj = biped->objects[idx];
-					logs::info(
-						"    {} item='{}' (0x{:08X}) partClone={}",
-						label,
-						obj.item ? SafeStr(obj.item->GetName()) : "<null>",
-						obj.item ? obj.item->GetFormID() : 0,
-						obj.partClone != nullptr);
-					if (obj.partClone) {
-						DumpScenegraphRecursive(obj.partClone.get(), 1);
-					}
-				}
-
-				logs::info("  [HairDump] BipedAnim other slots with partClone:");
-				for (std::uint32_t i = 0; i < RE::BIPED_OBJECTS::kEditorTotal; ++i) {
-					if (i == RE::BIPED_OBJECTS::kHead || i == RE::BIPED_OBJECTS::kHair ||
-					    i == RE::BIPED_OBJECTS::kLongHair || i == RE::BIPED_OBJECTS::kCirclet) {
-						continue;
-					}
-					const auto& obj = biped->objects[i];
-					if (obj.partClone) {
-						logs::info(
-							"    slot[{}] item='{}' (0x{:08X}) clone='{}'",
-							i,
-							obj.item ? SafeStr(obj.item->GetName()) : "<null>",
-							obj.item ? obj.item->GetFormID() : 0,
-							SafeStr(obj.partClone->name.c_str()));
-					}
-				}
-			}
-
-			logs::info("  [HairDump] === End Dump ===");
-		}
-
 		bool IsPhysicsBoneName(std::string_view a_name)
 		{
-			if (a_name.empty()) {
-				return false;
-			}
-			// FSMP auto-renamed hair bones look like "hdtSSEPhysics_AutoRename_Head_00000001 ..."
-			if (ContainsCaseInsensitive(a_name, "hdt")) {
-				return true;
-			}
+			if (a_name.empty()) return false;
+			if (ContainsCaseInsensitive(a_name, "hdt")) return true;
 			return !ContainsCaseInsensitive(a_name, "Head") &&
 			       !ContainsCaseInsensitive(a_name, "Neck") &&
 			       !ContainsCaseInsensitive(a_name, "Spine") &&
@@ -1301,129 +1198,72 @@ namespace DynamicHelmetHair
 		}
 
 		void InspectSmpHairAndStartProbe(
-			RE::PlayerCharacter*                a_player,
-			const std::vector<RE::BSGeometry*>& a_allHairGeoms,
-			const std::string&                  a_stateLabel)
+			RE::PlayerCharacter*                    a_player,
+			const std::vector<RE::NiTriBasedGeom*>& a_allHairGeoms,
+			const std::string&                      a_stateLabel)
 		{
 			if (!Settings::IsDebugLogging() || !a_player || a_allHairGeoms.empty()) {
 				return;
 			}
 
 			bool startedProbe = false;
-
 			for (auto* geom : a_allHairGeoms) {
-				if (!geom) {
-					continue;
-				}
+				if (!geom) continue;
 
 				bool        hasHdtExtra = false;
 				std::string extraSummary = FormatExtraDataNames(geom, &hasHdtExtra);
-				for (auto* p = geom->parent; p && !netimmerse_cast<RE::BSFaceGenNiNode*>(p); p = p->parent) {
+				for (auto* p = geom->m_parent; p && !RE::IsFaceGenNode(p); p = p->m_parent) {
 					bool              parentHdt = false;
 					const std::string pExtra = FormatExtraDataNames(p, &parentHdt);
-					if (parentHdt) {
-						hasHdtExtra = true;
-					}
+					if (parentHdt) hasHdtExtra = true;
 					if (pExtra != "none") {
-						if (extraSummary == "none") {
-							extraSummary = std::format("{}[{}]", SafeStr(p->name.c_str()), pExtra);
-						} else {
-							extraSummary += std::format("; {}[{}]", SafeStr(p->name.c_str()), pExtra);
-						}
+						if (extraSummary == "none") extraSummary = std::format("{}[{}]", SafeStr(RE::GetNiName(p)), pExtra);
+						else extraSummary += std::format("; {}[{}]", SafeStr(RE::GetNiName(p)), pExtra);
 					}
 				}
 
-				const auto*         skinInst = geom->GetGeometryRuntimeData().skinInstance.get();
-				const auto*         skinData = skinInst ? skinInst->skinData.get() : nullptr;
-				const std::uint32_t boneCount = (skinData && skinInst && skinInst->bones) ? skinData->GetBoneCount() : 0u;
+				const auto*         skinInst = geom->m_spSkinInstance;
+				const auto*         skinData = skinInst ? skinInst->m_spSkinData : nullptr;
+				const std::uint32_t boneCount = (skinData && skinInst && skinInst->m_ppkBones) ? skinData->m_uiBones : 0u;
 				const std::uint32_t clampedBones = (std::min)(boneCount, 1024u);
 
-				std::uint32_t            presentBones = 0;
-				std::uint32_t            attachedBones = 0;
-				std::string              first8;
 				std::vector<std::string> physicsBones;
-
-				if (clampedBones > 0 && skinInst->bones) {
+				if (clampedBones > 0 && skinInst->m_ppkBones) {
 					for (std::uint32_t i = 0; i < clampedBones; ++i) {
-						const auto* bone = skinInst->bones[i];
-						if (!bone) {
-							continue;
-						}
-						++presentBones;
-						if (bone->parent != nullptr) {
-							++attachedBones;
-						}
-						const char* bName = SafeStr(bone->name.c_str());
-						if (i < 8) {
-							if (!first8.empty()) {
-								first8 += ", ";
-							}
-							first8 += bName;
-						}
+						const auto* bone = skinInst->m_ppkBones[i];
+						if (!bone) continue;
+						const char* bName = SafeStr(RE::GetNiName(bone));
 						if (IsPhysicsBoneName(bName)) {
 							physicsBones.emplace_back(bName);
 						}
 					}
 				}
 
-				if (clampedBones > 2 || hasHdtExtra) {
-					logs::info(
-						"  [SMPDiag] state='{}' shape='{}' extraData=[{}] bones={} present={} attached={} first8=[{}]",
-						a_stateLabel,
-						SafeStr(geom->name.c_str()),
-						extraSummary,
-						boneCount,
-						presentBones,
-						attachedBones,
-						first8.empty() ? "none" : first8);
+				if ((clampedBones > 2 || hasHdtExtra) && !startedProbe && !physicsBones.empty()) {
+					const std::string& chosenBone = (physicsBones.size() >= 3) ? physicsBones[2] : physicsBones.back();
+					auto*              root3D = RE::ActorGet3D(a_player, false);
+					auto*              faceNode = RE::ActorGetFaceNodeSkinned(a_player);
+					auto*              boneObj = root3D ? RE::FindNiObjectByName(root3D, chosenBone.c_str()) : nullptr;
+					if (!boneObj && faceNode) boneObj = RE::FindNiObjectByName(faceNode, chosenBone.c_str());
+					auto* headObj = root3D ? RE::FindNiObjectByName(root3D, "NPC Head [Head]") : nullptr;
 
-					if (!startedProbe && !physicsBones.empty()) {
-						const std::string& chosenBone = (physicsBones.size() >= 3) ? physicsBones[2] : physicsBones.back();
-						auto*              root3D = a_player->Get3D(false);
-						auto*              faceNode = a_player->GetFaceNodeSkinned();
-						auto*              boneObj = root3D ? root3D->GetObjectByName(chosenBone) : nullptr;
-						if (!boneObj && faceNode) {
-							boneObj = faceNode->GetObjectByName(chosenBone);
+					if (boneObj && headObj) {
+						const RE::NiPoint3 worldPos = boneObj->m_worldTransform.pos;
+						const RE::NiPoint3 relHead = RE::InvertTransform(headObj->m_worldTransform) * worldPos;
+						{
+							std::scoped_lock lock(g_smpProbeMutex);
+							g_smpProbe = {};
+							g_smpProbe.stateLabel = a_stateLabel;
+							g_smpProbe.shapeName = SafeStr(RE::GetNiName(geom));
+							g_smpProbe.boneName = chosenBone;
+							g_smpProbe.startTime = std::chrono::steady_clock::now();
+							g_smpProbe.startWorldPos = worldPos;
+							g_smpProbe.startRelHeadPos = relHead;
+							g_smpProbe.prevRelHeadPos = relHead;
+							g_smpProbe.anchored = false;
+							g_smpProbeActive.store(true, std::memory_order_release);
 						}
-						auto* headObj = root3D ? root3D->GetObjectByName("NPC Head [Head]") : nullptr;
-
-						if (boneObj && headObj) {
-							const RE::NiPoint3 worldPos = boneObj->world.translate;
-							const RE::NiPoint3 relHead = headObj->world.Invert() * worldPos;
-
-							{
-								std::scoped_lock lock(g_smpProbeMutex);
-								g_smpProbe = {};
-								g_smpProbe.stateLabel = a_stateLabel;
-								g_smpProbe.shapeName = SafeStr(geom->name.c_str());
-								g_smpProbe.boneName = chosenBone;
-								g_smpProbe.startTime = std::chrono::steady_clock::now();
-								g_smpProbe.startWorldPos = worldPos;
-								g_smpProbe.startRelHeadPos = relHead;
-								g_smpProbe.prevRelHeadPos = relHead;
-								g_smpProbe.anchored = false;
-								g_smpProbeActive.store(true, std::memory_order_release);
-							}
-							startedProbe = true;
-
-							logs::info(
-								"  [SMPProbe:Queued] state='{}' shape='{}' bone='{}' (of {} physics bones) world=({:.3f}, {:.3f}, {:.3f}) relHead=({:.3f}, {:.3f}, {:.3f})",
-								a_stateLabel,
-								SafeStr(geom->name.c_str()),
-								chosenBone,
-								physicsBones.size(),
-								worldPos.x, worldPos.y, worldPos.z,
-								relHead.x, relHead.y, relHead.z);
-						} else {
-							logs::info(
-								"  [SMPProbe:LookupFailed] state='{}' shape='{}' bone='{}' (root3D={}, boneObj={}, headObj={})",
-								a_stateLabel,
-								SafeStr(geom->name.c_str()),
-								chosenBone,
-								root3D != nullptr,
-								boneObj != nullptr,
-								headObj != nullptr);
-						}
+						startedProbe = true;
 					}
 				}
 			}
@@ -1434,28 +1274,18 @@ namespace DynamicHelmetHair
 			if (!a_player || !g_smpProbeActive.load(std::memory_order_acquire)) {
 				return;
 			}
-
-			auto* root3D = a_player->Get3D(false);
-			auto* faceNode = a_player->GetFaceNodeSkinned();
-			auto* boneObj = root3D ? root3D->GetObjectByName(g_smpProbe.boneName) : nullptr;
-			if (!boneObj && faceNode) {
-				boneObj = faceNode->GetObjectByName(g_smpProbe.boneName);
-			}
-			auto* headObj = root3D ? root3D->GetObjectByName("NPC Head [Head]") : nullptr;
+			auto* root3D = RE::ActorGet3D(a_player, false);
+			auto* faceNode = RE::ActorGetFaceNodeSkinned(a_player);
+			auto* boneObj = root3D ? RE::FindNiObjectByName(root3D, g_smpProbe.boneName.c_str()) : nullptr;
+			if (!boneObj && faceNode) boneObj = RE::FindNiObjectByName(faceNode, g_smpProbe.boneName.c_str());
+			auto* headObj = root3D ? RE::FindNiObjectByName(root3D, "NPC Head [Head]") : nullptr;
 			if (!boneObj || !headObj) {
-				logs::info(
-					"  [SMPProbe:Aborted] state='{}' bone='{}' (root3D={}, bone={}, head={})",
-					g_smpProbe.stateLabel,
-					g_smpProbe.boneName,
-					root3D != nullptr,
-					boneObj != nullptr,
-					headObj != nullptr);
 				g_smpProbeActive.store(false, std::memory_order_release);
 				return;
 			}
 
-			const RE::NiPoint3 curWorld = boneObj->world.translate;
-			const RE::NiPoint3 curRelHead = headObj->world.Invert() * curWorld;
+			const RE::NiPoint3 curWorld = boneObj->m_worldTransform.pos;
+			const RE::NiPoint3 curRelHead = RE::InvertTransform(headObj->m_worldTransform) * curWorld;
 			const auto         now = std::chrono::steady_clock::now();
 
 			if (!g_smpProbe.anchored) {
@@ -1465,14 +1295,6 @@ namespace DynamicHelmetHair
 				g_smpProbe.startWorldPos = curWorld;
 				g_smpProbe.startRelHeadPos = curRelHead;
 				g_smpProbe.prevRelHeadPos = curRelHead;
-				logs::info(
-					"  [SMPProbe:Start] state='{}' shape='{}' bone='{}' culled={} world=({:.3f}, {:.3f}, {:.3f}) relHead=({:.3f}, {:.3f}, {:.3f})",
-					g_smpProbe.stateLabel,
-					g_smpProbe.shapeName,
-					g_smpProbe.boneName,
-					boneObj->GetAppCulled(),
-					curWorld.x, curWorld.y, curWorld.z,
-					curRelHead.x, curRelHead.y, curRelHead.z);
 				return;
 			}
 
@@ -1481,39 +1303,30 @@ namespace DynamicHelmetHair
 			}
 			g_smpProbe.lastSampleTime = now;
 
-			const float deltaWorld = (curWorld - g_smpProbe.startWorldPos).Length();
-			const float deltaRelHead = (curRelHead - g_smpProbe.startRelHeadPos).Length();
-			const float stepRelHead = (curRelHead - g_smpProbe.prevRelHeadPos).Length();
+			const float deltaWorld = RE::Length(curWorld - g_smpProbe.startWorldPos);
+			const float deltaRelHead = RE::Length(curRelHead - g_smpProbe.startRelHeadPos);
+			const float stepRelHead = RE::Length(curRelHead - g_smpProbe.prevRelHeadPos);
 
 			++g_smpProbe.frames;
 			g_smpProbe.maxDeltaWorld = (std::max)(g_smpProbe.maxDeltaWorld, deltaWorld);
 			g_smpProbe.maxDeltaRelHead = (std::max)(g_smpProbe.maxDeltaRelHead, deltaRelHead);
-			if (stepRelHead > 1e-4f) {
-				++g_smpProbe.movingFrames;
-			}
+			if (stepRelHead > 1e-4f) ++g_smpProbe.movingFrames;
 			g_smpProbe.prevRelHeadPos = curRelHead;
 
 			const double elapsedSec = std::chrono::duration<double>(now - g_smpProbe.startTime).count();
 			if (elapsedSec >= 1.0 && g_smpProbe.frames >= 10) {
 				logs::info(
-					"  [SMPProbe:End] state='{}' shape='{}' bone='{}' elapsed={:.2f}s frames={} movingFrames={} maxDeltaRelHead={:.4f} endDeltaRelHead={:.4f} maxDeltaWorld={:.4f} endWorld=({:.3f}, {:.3f}, {:.3f})",
-					g_smpProbe.stateLabel,
-					g_smpProbe.shapeName,
-					g_smpProbe.boneName,
-					elapsedSec,
-					g_smpProbe.frames,
-					g_smpProbe.movingFrames,
-					g_smpProbe.maxDeltaRelHead,
-					deltaRelHead,
-					g_smpProbe.maxDeltaWorld,
-					curWorld.x, curWorld.y, curWorld.z);
+					"  [SMPProbe:End] state='{}' shape='{}' bone='{}' elapsed={:.2f}s frames={} movingFrames={} maxDeltaRelHead={:.4f} maxDeltaWorld={:.4f}",
+					g_smpProbe.stateLabel, g_smpProbe.shapeName, g_smpProbe.boneName,
+					elapsedSec, g_smpProbe.frames, g_smpProbe.movingFrames,
+					g_smpProbe.maxDeltaRelHead, g_smpProbe.maxDeltaWorld);
 				g_smpProbeActive.store(false, std::memory_order_release);
 			}
 		}
 
 		bool UnhideHairGeometry(
 			ActorTrackState*     a_track,
-			RE::BSGeometry*      a_geom,
+			RE::NiTriBasedGeom*  a_geom,
 			RE::BSFaceGenNiNode* a_faceNode,
 			RE::NiAVObject*      a_actorRoot,
 			bool&                a_outDismember,
@@ -1526,21 +1339,20 @@ namespace DynamicHelmetHair
 				return false;
 			}
 
-			auto* skinInst = a_geom->GetGeometryRuntimeData().skinInstance.get();
-			if (auto* dismember = netimmerse_cast<RE::BSDismemberSkinInstance*>(skinInst)) {
-				auto& rd = dismember->GetRuntimeData();
-				if (rd.partitions && rd.numPartitions > 0 && rd.numPartitions < 256) {
+			if (auto* dismember = RE::AsBSDismemberSkinInstance(a_geom->m_spSkinInstance)) {
+				if (dismember->partitions && dismember->numPartitions > 0 && dismember->numPartitions < 256) {
 					bool backedUp = false;
-					for (std::int32_t i = 0; i < rd.numPartitions; ++i) {
-						if (!rd.partitions[i].visible) {
+					for (std::uint32_t i = 0; i < dismember->numPartitions; ++i) {
+						if (!dismember->partitions[i].visible) {
 							if (a_track && !backedUp) {
-								RecordDismemberBackup(*a_track, a_geom, rd);
+								RecordDismemberBackup(*a_track, a_geom, dismember);
 								backedUp = true;
 							}
-							const std::uint16_t slotID = rd.partitions[i].slot;
+							const std::uint16_t slotID = dismember->partitions[i].slot;
 							dismember->UpdateDismemberPartion(slotID, true);
-							if (!rd.partitions[i].visible) {
-								rd.partitions[i].visible = true;
+							if (!dismember->partitions[i].visible) {
+								dismember->partitions[i].visible = 1;
+								dismember->unk40 = true;
 							}
 							a_outDismember = true;
 						}
@@ -1548,8 +1360,8 @@ namespace DynamicHelmetHair
 				}
 			}
 
-			if (a_geom->GetAppCulled()) {
-				a_geom->SetAppCulled(false);
+			if (RE::GetAppCulled(a_geom)) {
+				RE::SetAppCulled(a_geom, false);
 				if (a_track) {
 					RecordUnculledNode(*a_track, a_geom);
 				}
@@ -1557,12 +1369,12 @@ namespace DynamicHelmetHair
 			}
 
 			int depth = 0;
-			for (auto* p = a_geom->parent; p && depth < 4; p = p->parent, ++depth) {
-				if (p == a_faceNode || p == a_actorRoot || netimmerse_cast<RE::BSFaceGenNiNode*>(p)) {
+			for (auto* p = a_geom->m_parent; p && depth < 4; p = p->m_parent, ++depth) {
+				if (p == a_faceNode || p == a_actorRoot || RE::IsFaceGenNode(p)) {
 					break;
 				}
-				if (p->GetAppCulled()) {
-					p->SetAppCulled(false);
+				if (RE::GetAppCulled(p)) {
+					RE::SetAppCulled(p, false);
 					if (a_track) {
 						RecordUnculledNode(*a_track, p);
 					}
@@ -1590,8 +1402,8 @@ namespace DynamicHelmetHair
 			}
 
 			const bool preHoodCullMode = state.isPreHood && !state.isForceOpen && (Settings::GetHoodHairMode() == 1);
-			auto*      faceNode = a_actor->GetFaceNodeSkinned();
-			auto*      actorRoot = a_actor->Get3D(false);
+			auto*      faceNode = RE::ActorGetFaceNodeSkinned(a_actor);
+			auto*      actorRoot = RE::ActorGet3D(a_actor, false);
 			if (!faceNode || !actorRoot) {
 				return;
 			}
@@ -1611,12 +1423,8 @@ namespace DynamicHelmetHair
 					bool dMod = false;
 					bool cMod = false;
 					if (UnhideHairGeometry(&track, geom, faceNode, actorRoot, dMod, cMod)) {
-						if (dMod) {
-							++dismemberCount;
-						}
-						if (cMod) {
-							++unculledCount;
-						}
+						if (dMod) ++dismemberCount;
+						if (cMod) ++unculledCount;
 					}
 				}
 			}
@@ -1624,81 +1432,53 @@ namespace DynamicHelmetHair
 			if (prunedRecords > 0 && Settings::IsDebugLogging()) {
 				logs::info(
 					"  [SyncUnhide:{}] Actor 0x{:08X}: released {} record(s) of hair objects no longer in its 3D",
-					a_source,
-					actorID,
-					prunedRecords);
+					a_source, actorID, prunedRecords);
 			}
 			if ((dismemberCount > 0 || unculledCount > 0) && Settings::IsDebugLogging()) {
 				logs::info(
 					"  [SyncUnhide:{}] Actor 0x{:08X}: Re-enabled dismember={} un-culled={} hair shape(s) synchronously",
-					a_source,
-					actorID,
-					dismemberCount,
-					unculledCount);
+					a_source, actorID, dismemberCount, unculledCount);
 			}
 		}
 
-		std::uint32_t RehidePreviouslyUnhiddenHair(ActorTrackState& a_track, const std::vector<RE::BSGeometry*>& a_allGeoms)
+		std::uint32_t RehidePreviouslyUnhiddenHair(ActorTrackState& a_track)
 		{
 			if (a_track.unculledNodesByUs.empty() && a_track.dismemberBackups.empty()) {
 				return 0;
 			}
 
-			if (Settings::IsDebugLogging()) {
-				for (auto* geom : a_allGeoms) {
-					if (geom) {
-						logs::info(
-							"  [DirectSwapRehide:Pre] '{}' culled={} dismember=[{}]",
-							SafeStr(geom->name.c_str()),
-							geom->GetAppCulled(),
-							FormatDismemberSlots(geom));
-					}
-				}
-			}
-
 			std::uint32_t reCulledNodes = 0;
 			for (const auto& nodePtr : a_track.unculledNodesByUs) {
-				if (nodePtr && !nodePtr->GetAppCulled()) {
-					nodePtr->SetAppCulled(true);
+				if (nodePtr && !RE::GetAppCulled(nodePtr.get())) {
+					RE::SetAppCulled(nodePtr.get(), true);
 					++reCulledNodes;
 				}
 			}
 
 			std::uint32_t reHidPartitions = 0;
 			for (const auto& rec : a_track.dismemberBackups) {
-				if (!rec.geom) {
-					continue;
-				}
-				auto* skinInst = rec.geom->GetGeometryRuntimeData().skinInstance.get();
-				auto* dismember = netimmerse_cast<RE::BSDismemberSkinInstance*>(skinInst);
-				if (!dismember) {
-					continue;
-				}
-				auto& rd = dismember->GetRuntimeData();
-				if (!rd.partitions || rd.numPartitions <= 0 || rd.numPartitions >= 256) {
+				if (!rec.geom) continue;
+				auto* dismember = RE::AsBSDismemberSkinInstance(rec.geom->m_spSkinInstance);
+				if (!dismember || !dismember->partitions ||
+				    dismember->numPartitions == 0 || dismember->numPartitions >= 256) {
 					continue;
 				}
 				const std::size_t count = (std::min)(
-					static_cast<std::size_t>(rd.numPartitions),
+					static_cast<std::size_t>(dismember->numPartitions),
 					rec.origPartitionVisible.size());
 				for (std::size_t i = 0; i < count; ++i) {
 					const bool origVis = rec.origPartitionVisible[i];
-					if (rd.partitions[i].visible != origVis) {
-						dismember->UpdateDismemberPartion(rd.partitions[i].slot, origVis);
-						rd.partitions[i].visible = origVis;
-						if (!origVis) {
-							++reHidPartitions;
-						}
+					if ((dismember->partitions[i].visible != 0) != origVis) {
+						dismember->UpdateDismemberPartion(dismember->partitions[i].slot, origVis);
+						dismember->partitions[i].visible = origVis ? 1 : 0;
+						if (!origVis) ++reHidPartitions;
 					}
 				}
-				rd.unk98 = rec.origUnk98;
+				dismember->unk40 = rec.origUnk40;
 			}
 
 			if (Settings::IsDebugLogging()) {
-				logs::info(
-					"  [DirectSwapRehide] Re-culled {} node(s) and re-hid {} partition(s) for excluded hood/helmet",
-					reCulledNodes,
-					reHidPartitions);
+				logs::info("  [DirectSwapRehide] Re-culled {} node(s) and re-hid {} partition(s)", reCulledNodes, reHidPartitions);
 			}
 			return reHidPartitions;
 		}
@@ -1725,14 +1505,11 @@ namespace DynamicHelmetHair
 
 			if (a_restoreIfAlive) {
 				if (auto* actor = RE::TESForm::LookupByID<RE::Actor>(a_actorID)) {
-					if (actor->Get3D(false) && !actor->IsDead()) {
-						auto*      faceNode = actor->GetFaceNodeSkinned();
+					if (RE::ActorGet3D(actor, false) && !actor->IsDead()) {
 						const auto state = FindCurrentHeadgearState(actor);
-						const auto discovery = CollectActorHairGeometries(actor, faceNode, state.wornHeadArmors, state.wornWigArmors);
-
 						HairSolver::RestoreActorHair(a_actorID);
 						if (hadTrack) {
-							const std::uint32_t reHidPartitions = RehidePreviouslyUnhiddenHair(removedTrack, discovery.allGeoms);
+							const std::uint32_t reHidPartitions = RehidePreviouslyUnhiddenHair(removedTrack);
 							if (!state.activeHeadgear && !state.hasHiddenHairHeadgear) {
 								RestoreHoodCulledAccessories(removedTrack);
 							}
@@ -1748,18 +1525,11 @@ namespace DynamicHelmetHair
 			removedTrack = {};
 			HairSolver::CleanupActor(a_actorID);
 
-			if (needsEngine3DReset && resetActor && resetActor->Get3D(false) && !resetActor->IsDead()) {
-				resetActor->DoReset3D(false);
+			if (needsEngine3DReset && resetActor && RE::ActorGet3D(resetActor, false) && !resetActor->IsDead()) {
+				RE::ActorQueueNiNodeUpdate(resetActor, false);
 				if (Settings::IsDebugLogging()) {
-					logs::info(
-						"[CleanupActor:{}] Triggered DoReset3D(false) on 0x{:08X} to restore vanilla dismemberment visibility",
-						a_reason,
-						a_actorID);
+					logs::info("[CleanupActor:{}] Triggered QueueNiNodeUpdate(false) on 0x{:08X}", a_reason, a_actorID);
 				}
-			}
-
-			if (hadTrack && Settings::IsDebugLogging()) {
-				logs::info("[CleanupActor:{}] Released tracked state for 0x{:08X}", a_reason, a_actorID);
 			}
 		}
 
@@ -1791,8 +1561,12 @@ namespace DynamicHelmetHair
 			}
 
 			for (const auto& handle : processLists->highActorHandles) {
-				auto actorPtr = handle.get();
-				auto* actor = actorPtr.get();
+				auto  refrPtr = handle.get();
+				auto* refr = refrPtr.get();
+				if (!refr || !refr->Is(RE::FormType::ActorCharacter)) {
+					continue;
+				}
+				auto* actor = static_cast<RE::Actor*>(refr);
 				if (!IsEligibleNPC(actor, a_player, true)) {
 					continue;
 				}
@@ -1805,8 +1579,9 @@ namespace DynamicHelmetHair
 					}
 				}
 
-				if (actor->GetWornArmor(Slot::kHair) || actor->GetWornArmor(Slot::kLongHair) ||
-				    (Settings::GetCircletMode() != 0 && actor->GetWornArmor(Slot::kCirclet))) {
+				if (RE::ActorGetWornArmorBySlotIndex(actor, kBipIdxHair) ||
+				    RE::ActorGetWornArmorBySlotIndex(actor, kBipIdxLongHair) ||
+				    (Settings::GetCircletMode() != 0 && RE::ActorGetWornArmorBySlotIndex(actor, kBipIdxCirclet))) {
 					EnqueueNPCUpdate(actorID);
 				}
 			}
@@ -1830,40 +1605,6 @@ namespace DynamicHelmetHair
 			}
 
 			HairSolver::ClearBackupCache();
-		}
-
-		void SyncSettingsFromMCM(const char* a_source)
-		{
-			const bool prevEnabled = Settings::IsEnabled();
-			const bool prevNPCs = Settings::IsEnableNPCs();
-			const bool prevFollowers = Settings::IsFollowersOnly();
-
-			const bool changed = Settings::ReloadFromMCM();
-
-			const bool curEnabled = Settings::IsEnabled();
-			const bool curNPCs = Settings::IsEnableNPCs();
-			const bool curFollowers = Settings::IsFollowersOnly();
-
-			if (!changed && curEnabled == prevEnabled) {
-				return;
-			}
-
-			if (curEnabled != prevEnabled) {
-				logs::info("[MCM:{}] bEnabled toggled {} -> {}", a_source, prevEnabled, curEnabled);
-				HeadgearInspector::SetModEnabled(curEnabled);
-				return;
-			}
-
-			if (curEnabled) {
-				if (curNPCs != prevNPCs) {
-					logs::info("[MCM:{}] bEnableNPCs toggled {} -> {}", a_source, prevNPCs, curNPCs);
-					HeadgearInspector::SetEnableNPCs(curNPCs);
-				}
-				if (curFollowers != prevFollowers) {
-					logs::info("[MCM:{}] bFollowersOnly toggled {} -> {}", a_source, prevFollowers, curFollowers);
-					HeadgearInspector::SetFollowersOnly(curFollowers);
-				}
-			}
 		}
 	}
 
@@ -1894,11 +1635,22 @@ namespace DynamicHelmetHair
 		}
 
 		if (auto* ui = RE::UI::GetSingleton()) {
-			ui->AddEventSink<RE::MenuOpenCloseEvent>(GetSingleton());
+			ui->AddEventSink(GetSingleton());
 			logs::info("Registered MenuOpenCloseEvent sink on UI");
 		} else {
 			logs::warn("RE::UI::GetSingleton() returned null");
 		}
+	}
+
+	void HeadgearInspector::OnPreLoadGame()
+	{
+		g_smpProbeActive.store(false, std::memory_order_release);
+		ClearNPCQueue();
+		{
+			std::scoped_lock lock(g_trackerMutex);
+			g_actorTrackers.clear();
+		}
+		HairSolver::ClearBackupCache();
 	}
 
 	void HeadgearInspector::OnPostLoadGame()
@@ -1911,7 +1663,6 @@ namespace DynamicHelmetHair
 		g_lastNPCMaintenanceTime = {};
 		g_lastNPCDiscoveryTime = {};
 		HairSolver::ClearBackupCache();
-		Settings::ReloadFromMCM();
 		if (!Settings::IsEnabled()) {
 			return;
 		}
@@ -1928,7 +1679,6 @@ namespace DynamicHelmetHair
 		g_lastNPCMaintenanceTime = {};
 		g_lastNPCDiscoveryTime = {};
 		HairSolver::ClearBackupCache();
-		Settings::ReloadFromMCM();
 		if (!Settings::IsEnabled()) {
 			return;
 		}
@@ -1954,8 +1704,6 @@ namespace DynamicHelmetHair
 					}
 				}
 			});
-		} else {
-			logs::error("SKSE::GetTaskInterface() returned null; cannot apply SetModEnabled({})", a_enabled);
 		}
 	}
 
@@ -1970,7 +1718,7 @@ namespace DynamicHelmetHair
 		if (auto* taskInterface = SKSE::GetTaskInterface()) {
 			taskInterface->AddTask([a_enabled]() {
 				auto*            player = RE::PlayerCharacter::GetSingleton();
-				const RE::FormID playerID = player ? player->GetFormID() : 0x14;
+				const RE::FormID playerID = player ? player->GetFormID() : 0x14u;
 				if (!a_enabled) {
 					ClearNPCQueue();
 					CleanupAllNPCTrackers(playerID, true);
@@ -1993,16 +1741,14 @@ namespace DynamicHelmetHair
 		if (auto* taskInterface = SKSE::GetTaskInterface()) {
 			taskInterface->AddTask([a_followersOnly]() {
 				auto*            player = RE::PlayerCharacter::GetSingleton();
-				const RE::FormID playerID = player ? player->GetFormID() : 0x14;
+				const RE::FormID playerID = player ? player->GetFormID() : 0x14u;
 				if (a_followersOnly) {
 					ClearNPCQueue();
 					std::vector<RE::FormID> toRemove;
 					{
 						std::scoped_lock lock(g_trackerMutex);
 						for (const auto& [id, _] : g_actorTrackers) {
-							if (id == playerID) {
-								continue;
-							}
+							if (id == playerID) continue;
 							auto* actor = RE::TESForm::LookupByID<RE::Actor>(id);
 							if (!actor || !actor->IsPlayerTeammate()) {
 								toRemove.push_back(id);
@@ -2020,21 +1766,11 @@ namespace DynamicHelmetHair
 		}
 	}
 
-	bool HeadgearInspector::HandlesActor(RE::Actor* a_actor)
-	{
-		if (!a_actor || !Settings::IsEnabled()) {
-			return false;
-		}
-		return a_actor->IsPlayerRef() || IsEligibleNPC(a_actor, nullptr, false);
-	}
-
 	void HeadgearInspector::RefreshAllActiveActors()
 	{
 		if (auto* taskInterface = SKSE::GetTaskInterface()) {
 			taskInterface->AddTask([]() {
-				if (!Settings::IsEnabled()) {
-					return;
-				}
+				if (!Settings::IsEnabled()) return;
 				auto* player = RE::PlayerCharacter::GetSingleton();
 				if (player) {
 					UpdateActorHeadgear(player, "SMF:Refresh", false);
@@ -2045,9 +1781,7 @@ namespace DynamicHelmetHair
 					{
 						std::scoped_lock lock(g_trackerMutex);
 						for (const auto& [id, _] : g_actorTrackers) {
-							if (id != playerID) {
-								npcIDs.push_back(id);
-							}
+							if (id != playerID) npcIDs.push_back(id);
 						}
 					}
 					for (const auto id : npcIDs) {
@@ -2062,9 +1796,7 @@ namespace DynamicHelmetHair
 
 	void HeadgearInspector::OnPlayerItemEquippedSync(RE::PlayerCharacter* a_player)
 	{
-		if (!Settings::IsEnabled()) {
-			return;
-		}
+		if (!Settings::IsEnabled()) return;
 		UnhideActorHairSynchronously(a_player, "OnItemEquipped");
 	}
 
@@ -2073,6 +1805,14 @@ namespace DynamicHelmetHair
 		if (a_npc && !a_npc->IsPlayerRef() && Settings::IsEnabled() && Settings::IsEnableNPCs()) {
 			EnqueueNPCUpdate(a_npc->GetFormID());
 		}
+	}
+
+	bool HeadgearInspector::HandlesActor(RE::Actor* a_actor)
+	{
+		if (!a_actor || !Settings::IsEnabled()) {
+			return false;
+		}
+		return a_actor->IsPlayerRef() || IsEligibleNPC(a_actor, nullptr, false);
 	}
 
 	void HeadgearInspector::OnNPCItemEquipped(RE::Character* a_npc)
@@ -2084,35 +1824,30 @@ namespace DynamicHelmetHair
 
 	void HeadgearInspector::OnActor3DDetaching(RE::FormID a_actorID)
 	{
-		if (a_actorID == 0) {
+		if (a_actorID == 0) return;
+
+		bool tracked = false;
+		{
+			std::scoped_lock lock(g_trackerMutex);
+			tracked = g_actorTrackers.contains(a_actorID);
+		}
+		if (!tracked) {
 			return;
 		}
 
 		const auto cleanup = [](RE::FormID a_id) {
-			bool tracked = false;
-			{
-				std::scoped_lock lock(g_trackerMutex);
-				tracked = g_actorTrackers.contains(a_id);
-			}
-			if (tracked) {
-				CleanupActorState(a_id, "Character::Set3D(null)", false);
-			} else {
-				HairSolver::CleanupActor(a_id);
-			}
+			CleanupActorState(a_id, "Character::Set3D(null)", false);
 		};
 
-		// The cleanup swaps TriShape buffer pointers back and Release()s our buffers, which must not
-		// race the main-thread renderer. The detached 3D stays alive through the backups' NiPointers,
-		// so deferring the restore to the main thread is safe.
 		if (!HairSolver::IsOnMainThread()) {
 			if (auto* taskInterface = SKSE::GetTaskInterface()) {
-				HairSolver::WarnIfOffMainThread("Character::Set3D(null) cleanup (deferred to main thread)", a_actorID);
+				if (Settings::IsDebugLogging()) {
+					logs::info("[HeadgearInspector] Deferring Character::Set3D(null) cleanup for tracked actor 0x{:08X} to main thread", a_actorID);
+				}
 				taskInterface->AddTask([a_actorID, cleanup]() {
 					cleanup(a_actorID);
-					// New 3D may have been attached and solved before this task ran; re-queue so the
-					// fresh solve this cleanup just undid is redone.
 					auto* actor = RE::TESForm::LookupByID<RE::Actor>(a_actorID);
-					if (actor && actor->Get3D(false) && Settings::IsEnabled() && Settings::IsEnableNPCs()) {
+					if (actor && RE::ActorGet3D(actor, false) && Settings::IsEnabled() && Settings::IsEnableNPCs()) {
 						EnqueueNPCUpdate(a_actorID);
 					}
 				});
@@ -2133,54 +1868,36 @@ namespace DynamicHelmetHair
 		if (!a_faceNode || !g_smpProbeActive.load(std::memory_order_acquire)) {
 			return;
 		}
-
 		auto* player = RE::PlayerCharacter::GetSingleton();
-		if (!player || a_faceNode != player->GetFaceNodeSkinned()) {
+		if (!player || a_faceNode != RE::ActorGetFaceNodeSkinned(player)) {
 			return;
 		}
-
 		if (auto* ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused()) {
 			return;
 		}
-
 		std::scoped_lock lock(g_smpProbeMutex);
 		if (!g_smpProbeActive.load(std::memory_order_acquire)) {
 			return;
 		}
-
 		TickSmpBoneProbeLocked(player);
 	}
 
 	void HeadgearInspector::OnPlayerUpdateTick(RE::PlayerCharacter* a_player)
 	{
-		if (!a_player) {
+		if (!a_player || !Settings::IsEnabled()) {
 			return;
 		}
 
-		const auto now = std::chrono::steady_clock::now();
-
-		if (g_mcmSyncPending.load(std::memory_order_acquire)) {
-			const double elapsedMs = std::chrono::duration<double, std::milli>(now - g_mcmSyncStartTime).count();
-			if (elapsedMs >= kMcmSyncDelayMs) {
-				g_mcmSyncPending.store(false, std::memory_order_release);
-				SyncSettingsFromMCM("JournalMenu:CloseDeferred");
-			}
-		}
-
-		if (!Settings::IsEnabled()) {
-			return;
-		}
-
+		const auto       now = std::chrono::steady_clock::now();
 		const RE::FormID playerID = a_player->GetFormID();
 
-		// 1. Player visibility persistence & helmet streaming retry
+		// 1. Player visibility persistence, helmet retry, hair-attach poll & biped 3D fingerprint monitor
 		{
-			std::vector<RE::NiPointer<RE::BSGeometry>> trackedGeomsCopy;
-			bool                                       playerRetryDue = false;
-			RE::FormID                                 retryGearID = 0;
-			bool                                       hairWaitDue = false;
-			bool                                       hairWaitExpired = false;
-			RE::FormID                                 hairWaitGearID = 0;
+			std::vector<RE::NiRefPtr<RE::NiTriBasedGeom>> trackedGeomsCopy;
+			bool                                          playerRetryDue = false;
+			RE::FormID                                    retryGearID = 0;
+			bool                                          hairWaitDue = false;
+			RE::FormID                                    hairWaitGearID = 0;
 
 			{
 				std::scoped_lock lock(g_trackerMutex);
@@ -2190,19 +1907,15 @@ namespace DynamicHelmetHair
 						trackedGeomsCopy = track.trackedHairGeoms;
 					}
 					if (track.retryActive) {
-						const double elapsedMs = std::chrono::duration<double, std::milli>(now - track.lastRetryTime).count();
-						if (elapsedMs >= kRetryIntervalMs) {
+						if (std::chrono::duration<double, std::milli>(now - track.lastRetryTime).count() >= kRetryIntervalMs) {
 							playerRetryDue = true;
 							retryGearID = track.retryHeadgearFormID;
 						}
 					} else if (track.hairWaitActive) {
-						const double elapsedMs =
-							std::chrono::duration<double, std::milli>(now - track.hairWaitLastPollTime).count();
-						if (elapsedMs >= kHairAttachPollIntervalMs) {
+						if (std::chrono::duration<double, std::milli>(now - track.hairWaitLastPollTime).count() >= kHairAttachPollIntervalMs) {
 							hairWaitGearID = track.hairWaitHeadgearFormID;
 							if (track.hairWaitPolls >= kMaxHairAttachPolls) {
 								CancelHairAttachWait(track);
-								hairWaitExpired = true;
 							} else {
 								++track.hairWaitPolls;
 								track.hairWaitLastPollTime = now;
@@ -2214,35 +1927,18 @@ namespace DynamicHelmetHair
 			}
 
 			if (!trackedGeomsCopy.empty()) {
-				auto*         faceNode = a_player->GetFaceNodeSkinned();
-				auto*         actorRoot = a_player->Get3D(false);
-				std::uint32_t reDismember = 0;
-				std::uint32_t reUnculled = 0;
-				{
-					std::scoped_lock lock(g_trackerMutex);
-					if (auto it = g_actorTrackers.find(playerID); it != g_actorTrackers.end()) {
-						for (const auto& geomPtr : trackedGeomsCopy) {
-							if (!geomPtr) {
-								continue;
-							}
-							bool dMod = false;
-							bool cMod = false;
-							if (UnhideHairGeometry(&it->second, geomPtr.get(), faceNode, actorRoot, dMod, cMod)) {
-								if (dMod) {
-									++reDismember;
-								}
-								if (cMod) {
-									++reUnculled;
-								}
-							}
-						}
-					}
+				auto* faceNode = RE::ActorGetFaceNodeSkinned(a_player);
+				auto* actorRoot = RE::ActorGet3D(a_player, false);
+				if (faceNode) {
+					HairSolver::ReapplyIfOverwritten("Player:Tick", faceNode, false);
 				}
-				if ((reDismember > 0 || reUnculled > 0) && Settings::IsDebugLogging()) {
-					logs::info(
-						"  [VisibilityPersistence] Re-enabled dismember={} un-culled={} hair shape(s)",
-						reDismember,
-						reUnculled);
+				std::scoped_lock lock(g_trackerMutex);
+				if (auto it = g_actorTrackers.find(playerID); it != g_actorTrackers.end()) {
+					for (const auto& geomPtr : trackedGeomsCopy) {
+						if (!geomPtr) continue;
+						bool dMod = false, cMod = false;
+						UnhideHairGeometry(&it->second, geomPtr.get(), faceNode, actorRoot, dMod, cMod);
+					}
 				}
 			}
 
@@ -2266,13 +1962,6 @@ namespace DynamicHelmetHair
 				}
 			}
 
-			if (hairWaitExpired && Settings::IsDebugLogging()) {
-				logs::info(
-					"[HairAttachWait] Hair never attached under headgear 0x{:08X} within {:.0f} ms; waiting for the next 3D update",
-					hairWaitGearID,
-					kMaxHairAttachPolls * kHairAttachPollIntervalMs);
-			}
-
 			if (hairWaitDue) {
 				const auto state = FindCurrentHeadgearState(a_player);
 				if (state.hasHiddenHairHeadgear || !FitGearOf(state) ||
@@ -2287,10 +1976,10 @@ namespace DynamicHelmetHair
 			}
 
 			{
-				RE::FormID    activeGearID = 0;
-				RE::FormID    activeCircletID = 0;
-				bool          retryActive = false;
+				RE::FormID            activeGearID = 0;
+				RE::FormID            activeCircletID = 0;
 				Headgear3DFingerprint savedFp;
+				bool                  retryActive = false;
 				{
 					std::scoped_lock lock(g_trackerMutex);
 					if (auto it = g_actorTrackers.find(playerID); it != g_actorTrackers.end()) {
@@ -2300,7 +1989,6 @@ namespace DynamicHelmetHair
 						retryActive = it->second.retryActive;
 					}
 				}
-
 				if (activeGearID != 0 && !retryActive) {
 					if (auto* gear = RE::TESForm::LookupByID<RE::TESObjectARMO>(activeGearID)) {
 						const auto curFp = ComputeTrackedFitFingerprint(a_player, gear, activeCircletID);
@@ -2335,9 +2023,7 @@ namespace DynamicHelmetHair
 			RE::FormID nextNPC = 0;
 			{
 				std::scoped_lock lock(g_npcQueueMutex);
-				if (g_npcPendingQueue.empty()) {
-					break;
-				}
+				if (g_npcPendingQueue.empty()) break;
 				nextNPC = g_npcPendingQueue.front();
 				g_npcPendingQueue.pop_front();
 				g_npcPendingSet.erase(nextNPC);
@@ -2347,7 +2033,7 @@ namespace DynamicHelmetHair
 			if (IsEligibleNPC(actor, a_player, true)) {
 				UpdateActorHeadgear(actor, "NPCQueue", false);
 			} else {
-				const bool aliveWith3D = actor && actor->Get3D(false) && !actor->IsDead();
+				const bool aliveWith3D = actor && RE::ActorGet3D(actor, false) && !actor->IsDead();
 				CleanupActorState(nextNPC, "NPCQueue:Ineligible", aliveWith3D);
 			}
 		}
@@ -2361,9 +2047,7 @@ namespace DynamicHelmetHair
 			{
 				std::scoped_lock lock(g_trackerMutex);
 				for (const auto& [id, _] : g_actorTrackers) {
-					if (id != playerID) {
-						trackedNPCs.push_back(id);
-					}
+					if (id != playerID) trackedNPCs.push_back(id);
 				}
 			}
 
@@ -2373,19 +2057,19 @@ namespace DynamicHelmetHair
 			for (const auto npcID : trackedNPCs) {
 				auto* actor = RE::TESForm::LookupByID<RE::Actor>(npcID);
 				if (!IsEligibleNPC(actor, a_player, false) ||
-				    (actor->GetPosition() - a_player->GetPosition()).SqrLength() > hysteresisDistSq) {
-					const bool aliveWith3D = actor && actor->Get3D(false) && !actor->IsDead();
+				    RE::SqrLength(actor->GetPosition() - a_player->GetPosition()) > hysteresisDistSq) {
+					const bool aliveWith3D = actor && RE::ActorGet3D(actor, false) && !actor->IsDead();
 					CleanupActorState(npcID, "NPCMaintenance:OutOfRangeOrInvalid", aliveWith3D);
 					continue;
 				}
 
-				auto* faceNode = actor->GetFaceNodeSkinned();
-				auto* actorRoot = actor->Get3D(false);
+				auto* faceNode = RE::ActorGetFaceNodeSkinned(actor);
+				auto* actorRoot = RE::ActorGet3D(actor, false);
 
-				bool          retryDue = false;
-				bool          retryActive = false;
-				RE::FormID    activeGearID = 0;
-				RE::FormID    activeCircletID = 0;
+				bool                  retryDue = false;
+				bool                  retryActive = false;
+				RE::FormID            activeGearID = 0;
+				RE::FormID            activeCircletID = 0;
 				Headgear3DFingerprint savedFp;
 				{
 					std::scoped_lock lock(g_trackerMutex);
@@ -2393,21 +2077,16 @@ namespace DynamicHelmetHair
 						auto& track = it->second;
 						if (track.openHeadgearActive && !track.trackedHairGeoms.empty()) {
 							for (const auto& geomPtr : track.trackedHairGeoms) {
-								if (!geomPtr) {
-									continue;
-								}
-								bool dMod = false;
-								bool cMod = false;
+								if (!geomPtr) continue;
+								bool dMod = false, cMod = false;
 								UnhideHairGeometry(&track, geomPtr.get(), faceNode, actorRoot, dMod, cMod);
 							}
 						}
-						if (track.retryActive) {
-							const double elapsedMs = std::chrono::duration<double, std::milli>(now - track.lastRetryTime).count();
-							if (elapsedMs >= kRetryIntervalMs) {
-								++track.retryAttempts;
-								track.lastRetryTime = now;
-								retryDue = true;
-							}
+						if (track.retryActive &&
+						    std::chrono::duration<double, std::milli>(now - track.lastRetryTime).count() >= kRetryIntervalMs) {
+							++track.retryAttempts;
+							track.lastRetryTime = now;
+							retryDue = true;
 						}
 						retryActive = track.retryActive;
 						activeGearID = track.activeHeadgearFormID;
@@ -2450,11 +2129,9 @@ namespace DynamicHelmetHair
 		if (a_clearCache) {
 			g_clearCachePending.store(true, std::memory_order_release);
 		}
-
 		if (g_updatePending.exchange(true, std::memory_order_acq_rel)) {
 			return;
 		}
-
 		if (auto* taskInterface = SKSE::GetTaskInterface()) {
 			taskInterface->AddTask([a_reason]() {
 				g_updatePending.store(false, std::memory_order_release);
@@ -2467,7 +2144,6 @@ namespace DynamicHelmetHair
 			});
 		} else {
 			g_updatePending.store(false, std::memory_order_release);
-			logs::error("SKSE::GetTaskInterface() returned null; cannot schedule headgear update");
 		}
 	}
 
@@ -2478,11 +2154,11 @@ namespace DynamicHelmetHair
 		if (!Settings::IsEnabled() || !a_event || !a_event->actor) {
 			return RE::BSEventNotifyControl::kContinue;
 		}
-
-		auto* actor = a_event->actor->As<RE::Actor>();
-		if (!actor) {
+		auto* refr = a_event->actor.get();
+		if (!refr || !refr->Is(RE::FormType::ActorCharacter)) {
 			return RE::BSEventNotifyControl::kContinue;
 		}
+		auto* actor = static_cast<RE::Actor*>(refr);
 
 		if (!actor->IsPlayerRef()) {
 			if (!Settings::IsEnableNPCs() || actor->IsDead()) {
@@ -2538,16 +2214,11 @@ namespace DynamicHelmetHair
 			logs::info(
 				"[TESEquipEvent] {} '{}' (0x{:08X}, edid='{}') | active={} preHood={} excluded={} wig={} circlet={} | ARMO={} | ARMA={}",
 				a_event->equipped ? "EQUIPPED" : "UNEQUIPPED",
-				SafeStr(armor->GetName()),
+				SafeStr(armor->fullName.GetFullName()),
 				armor->GetFormID(),
 				GetArmorEditorID(armor),
-				cls.isActiveHeadgear,
-				cls.isPreHood,
-				cls.isExcludedHeadgear,
-				cls.isWig,
-				cls.isCirclet,
-				FormatHeadSlots(cls.armoMask),
-				FormatHeadSlots(cls.armaUnionMask));
+				cls.isActiveHeadgear, cls.isPreHood, cls.isExcludedHeadgear, cls.isWig, cls.isCirclet,
+				FormatHeadSlots(cls.armoMask), FormatHeadSlots(cls.armaUnionMask));
 		}
 
 		if (a_event->equipped && cls.isActiveHeadgear && player) {
@@ -2565,15 +2236,14 @@ namespace DynamicHelmetHair
 		if (!Settings::IsEnabled() || !a_event || !a_event->reference) {
 			return RE::BSEventNotifyControl::kContinue;
 		}
-
 		if (a_event->reference->IsPlayerRef()) {
 			SchedulePlayerUpdate("NiNodeUpdateEvent", false);
-		} else if (Settings::IsEnableNPCs()) {
-			if (auto* actor = a_event->reference->As<RE::Actor>(); actor && !actor->IsDead()) {
+		} else if (Settings::IsEnableNPCs() && a_event->reference->Is(RE::FormType::ActorCharacter)) {
+			auto* actor = static_cast<RE::Actor*>(a_event->reference);
+			if (!actor->IsDead()) {
 				EnqueueNPCUpdate(actor->GetFormID());
 			}
 		}
-
 		return RE::BSEventNotifyControl::kContinue;
 	}
 
@@ -2581,61 +2251,34 @@ namespace DynamicHelmetHair
 		const RE::MenuOpenCloseEvent* a_event,
 		RE::BSTEventSource<RE::MenuOpenCloseEvent>*)
 	{
-		if (!a_event) {
+		if (!a_event || !Settings::IsEnabled() || !IsTrackedPauseMenu(a_event->menuName)) {
 			return RE::BSEventNotifyControl::kContinue;
 		}
 
-		if (!a_event->opening && a_event->menuName == RE::JournalMenu::MENU_NAME) {
-			g_mcmSyncStartTime = std::chrono::steady_clock::now();
-			g_mcmSyncPending.store(true, std::memory_order_release);
-			if (auto* taskInterface = SKSE::GetTaskInterface()) {
-				taskInterface->AddTask([]() {
-					SyncSettingsFromMCM("JournalMenu:Close");
-				});
-			}
-			return RE::BSEventNotifyControl::kContinue;
-		}
-
-		if (!Settings::IsEnabled() || !IsTrackedPauseMenu(a_event->menuName)) {
-			return RE::BSEventNotifyControl::kContinue;
-		}
-
-		if (!a_event->opening && a_event->menuName == RE::RaceSexMenu::MENU_NAME) {
-			if (Settings::IsDebugLogging()) {
-				logs::info("[MenuOpenCloseEvent] RaceSexMenu closed — scheduling full headgear/hair refresh");
-			}
+		if (!a_event->opening && std::string_view(a_event->menuName.c_str()) == RE::RaceSexMenu::MENU_NAME) {
 			SchedulePlayerUpdate("RaceSexMenu:Close", true);
 			return RE::BSEventNotifyControl::kContinue;
 		}
 
 		if (HairSolver::HasActiveDeformation()) {
-			if (Settings::IsDebugLogging()) {
-				logs::info(
-					"[MenuOpenCloseEvent] '{}' {} — reapplying + scheduling deferred sentinel check",
-					SafeStr(a_event->menuName.c_str()),
-					a_event->opening ? "opened" : "closed");
-			}
-
 			if (auto* player = RE::PlayerCharacter::GetSingleton()) {
 				HairSolver::ReapplyIfOverwritten(
 					a_event->opening ? "Menu:Open" : "Menu:Close",
-					player->GetFaceNodeSkinned(),
+					RE::ActorGetFaceNodeSkinned(player),
 					false);
 			}
-
 			if (auto* taskInterface = SKSE::GetTaskInterface()) {
 				const bool opening = a_event->opening;
 				taskInterface->AddTask([opening]() {
 					if (auto* player = RE::PlayerCharacter::GetSingleton()) {
 						HairSolver::ReapplyIfOverwritten(
 							opening ? "Menu:OpenDeferred" : "Menu:CloseDeferred",
-							player->GetFaceNodeSkinned(),
+							RE::ActorGetFaceNodeSkinned(player),
 							true);
 					}
 				});
 			}
 		}
-
 		return RE::BSEventNotifyControl::kContinue;
 	}
 
@@ -2643,7 +2286,7 @@ namespace DynamicHelmetHair
 		const RE::TESObjectLoadedEvent* a_event,
 		RE::BSTEventSource<RE::TESObjectLoadedEvent>*)
 	{
-		if (!a_event || a_event->formID == 0 || a_event->formID == 0x14) {
+		if (!a_event || a_event->formID == 0 || a_event->formID == 0x14u) {
 			return RE::BSEventNotifyControl::kContinue;
 		}
 
@@ -2670,7 +2313,6 @@ namespace DynamicHelmetHair
 				EnqueueNPCUpdate(formID);
 			}
 		}
-
 		return RE::BSEventNotifyControl::kContinue;
 	}
 
@@ -2681,7 +2323,6 @@ namespace DynamicHelmetHair
 		if (!a_event || !a_event->actorDying || a_event->actorDying->IsPlayerRef()) {
 			return RE::BSEventNotifyControl::kContinue;
 		}
-
 		const RE::FormID actorID = a_event->actorDying->GetFormID();
 		if (actorID != 0) {
 			if (auto* taskInterface = SKSE::GetTaskInterface()) {
@@ -2690,28 +2331,21 @@ namespace DynamicHelmetHair
 				});
 			}
 		}
-
 		return RE::BSEventNotifyControl::kContinue;
 	}
 
 	void HeadgearInspector::CheckHairPartitionsOnly(RE::Actor* a_actor, const char* a_reason)
 	{
-		if (!Settings::IsEnabled() || !a_actor) {
-			return;
-		}
-
+		if (!Settings::IsEnabled() || !a_actor) return;
 		const auto state = FindCurrentHeadgearState(a_actor);
 		if (state.hasHiddenHairHeadgear || !state.activeHeadgear || HeadgearAppearanceReplaced(a_actor, state.activeHeadgear)) {
 			return;
 		}
-
 		const bool preHoodCullMode = state.isPreHood && !state.isForceOpen && (Settings::GetHoodHairMode() == 1);
-		auto*      faceNode = a_actor->GetFaceNodeSkinned();
-		if (!faceNode) {
-			return;
-		}
+		auto*      faceNode = RE::ActorGetFaceNodeSkinned(a_actor);
+		if (!faceNode) return;
 
-		auto*      actorRoot = a_actor->Get3D(false);
+		auto*      actorRoot = RE::ActorGet3D(a_actor, false);
 		const auto discovery = CollectActorHairGeometries(a_actor, faceNode, state.wornHeadArmors, state.wornWigArmors);
 		bool       anyReset = false;
 		{
@@ -2719,22 +2353,16 @@ namespace DynamicHelmetHair
 			auto&            track = g_actorTrackers[a_actor->GetFormID()];
 			PruneDetachedHairRecords(track, a_actor, discovery.allGeoms);
 			for (auto* geom : discovery.allGeoms) {
-				if (ShouldKeepCulledAsHoodAccessory(geom, preHoodCullMode)) {
-					continue;
-				}
-				bool dMod = false;
-				bool cMod = false;
+				if (ShouldKeepCulledAsHoodAccessory(geom, preHoodCullMode)) continue;
+				bool dMod = false, cMod = false;
 				if (UnhideHairGeometry(&track, geom, faceNode, actorRoot, dMod, cMod)) {
 					anyReset = true;
 				}
 			}
 		}
-
 		if (anyReset) {
-			logs::warn(
-				"[PersistenceCheck:{}] Skyrim reset hair visibility under '{}' — re-enabled",
-				a_reason,
-				SafeStr(state.activeHeadgear->GetName()));
+			logs::warn("[PersistenceCheck:{}] Skyrim reset hair visibility under '{}' — re-enabled",
+				a_reason, SafeStr(state.activeHeadgear->fullName.GetFullName()));
 		}
 	}
 
@@ -2744,53 +2372,44 @@ namespace DynamicHelmetHair
 			DisableAndRestoreOnMainThread();
 			return;
 		}
-
-		if (!a_actor) {
-			return;
-		}
+		if (!a_actor) return;
 
 		const RE::FormID actorID = a_actor->GetFormID();
 		const bool       isPlayer = a_actor->IsPlayerRef();
-
-		auto* faceNode = a_actor->GetFaceNodeSkinned();
-		auto* actorRoot = a_actor->Get3D(false);
+		auto*            faceNode = RE::ActorGetFaceNodeSkinned(a_actor);
+		auto*            actorRoot = RE::ActorGet3D(a_actor, false);
 		if (!faceNode || !actorRoot) {
-			if (!isPlayer) {
-				CleanupActorState(actorID, "UpdateActorHeadgear:No3D", false);
-			}
+			if (!isPlayer) CleanupActorState(actorID, "UpdateActorHeadgear:No3D", false);
 			return;
 		}
 
 		const auto state = FindCurrentHeadgearState(a_actor);
 		const auto discovery = CollectActorHairGeometries(a_actor, faceNode, state.wornHeadArmors, state.wornWigArmors);
 
-		// A transmog system may preserve the real ARMO identity while staging a
-		// different ARMA/model. Never use that replacement hair as a helmet shell.
+		// Transmog / appearance-replacement guard
 		if (HeadgearAppearanceReplaced(a_actor, state.activeHeadgear)) {
 			HairSolver::RestoreActorHair(actorID);
 			const auto fp = ComputeHeadgear3DFingerprint(a_actor, state.activeHeadgear);
-			bool changed = false;
+			bool       changed = false;
 			{
 				std::scoped_lock lock(g_trackerMutex);
-				auto& track = g_actorTrackers[actorID];
+				auto&            track = g_actorTrackers[actorID];
 				changed = track.activeHeadgearFormID != state.activeHeadgear->GetFormID() ||
-					!track.activeHeadgear3DFingerprint.SameObjects(fp) || !track.headgearHiddenByExternalMod;
+				          !track.activeHeadgear3DFingerprint.SameObjects(fp) || !track.headgearHiddenByExternalMod;
 				RestoreHoodCulledAccessories(track);
-				// Don't re-hide the hair we unhid: the engine already re-evaluated hair visibility when it attached
-				// the replacement model. Dynamic Armor Variants variants such as Helmet Toggle 2 / Dynamic Lowered
-				// Hoods use overrideHead=showAll, and re-hiding there left the character bald with the hood lowered.
 				ClearUnhiddenRecords(track);
 				ClearTrackedHairGeoms(track);
 				CancelHelmetRetry(track);
 				CancelHairAttachWait(track);
-				// Retain the fingerprint monitor so normal fitting resumes when the
-				// real headgear's own addon/model returns, without an equip event.
 				track.activeHeadgearFormID = state.activeHeadgear->GetFormID();
 				track.activeCircletFormID = 0;
 				track.activeHeadgear3DFingerprint = fp;
 				track.headgearHiddenByExternalMod = true;
 			}
-			if (changed) logs::info("[OG-TRANSMOG-GUARD1] actor=0x{:08X} gear=0x{:08X} '{}' displayed addon does not belong to worn headgear; restored hair and suspended fitting until its model changes", actorID, state.activeHeadgear->GetFormID(), SafeStr(state.activeHeadgear->GetName()));
+			if (changed) {
+				logs::info("[TransmogGuard] actor=0x{:08X} gear=0x{:08X} '{}' displayed addon replaced; suspended fitting until model changes",
+					actorID, state.activeHeadgear->GetFormID(), SafeStr(state.activeHeadgear->fullName.GetFullName()));
+			}
 			return;
 		}
 
@@ -2800,30 +2419,15 @@ namespace DynamicHelmetHair
 
 		if (Settings::IsDebugLogging() && !a_fromRetry) {
 			logs::info(
-				"[UpdateActorHeadgear:{}] actor=0x{:08X} player={} hasHiddenHairHeadgear={} headgear='{}' (0x{:08X}) circlet='{}' (0x{:08X}, iCircletMode={}) preHood={} forceOpen={} bodySlot={} hairGeoms={} (dyn={} static={} skippedProxies={}) active={}",
-				a_reason,
-				actorID,
-				isPlayer,
-				state.hasHiddenHairHeadgear,
-				state.activeHeadgear ? SafeStr(state.activeHeadgear->GetName()) : "<none>",
-				state.activeHeadgear ? state.activeHeadgear->GetFormID() : 0,
-				state.circlet ? SafeStr(state.circlet->GetName()) : "<none>",
-				state.circlet ? state.circlet->GetFormID() : 0,
+				"[UpdateActorHeadgear:{}] actor=0x{:08X} player={} hidden={} headgear='{}' (0x{:08X}) circlet='{}' (0x{:08X}, iCircletMode={}) preHood={} forceOpen={} bodySlot={} hairGeoms={} (skippedProxies={}) active={}",
+				a_reason, actorID, isPlayer, state.hasHiddenHairHeadgear,
+				state.activeHeadgear ? SafeStr(state.activeHeadgear->fullName.GetFullName()) : "<none>",
+				state.activeHeadgear ? state.activeHeadgear->GetFormID() : 0u,
+				state.circlet ? SafeStr(state.circlet->fullName.GetFullName()) : "<none>",
+				state.circlet ? state.circlet->GetFormID() : 0u,
 				Settings::GetCircletMode(),
-				state.isPreHood,
-				state.isForceOpen,
-				state.hasBodySlot,
-				discovery.allGeoms.size(),
-				discovery.dynamicShapes.size(),
-				discovery.staticGeoms.size(),
-				discovery.skippedProxies,
-				shouldShowAndFitHair);
-		}
-
-		if (isPlayer && discovery.allGeoms.empty() && Settings::IsDebugLogging() && !a_fromRetry) {
-			if (auto* player = RE::PlayerCharacter::GetSingleton()) {
-				DumpPlayerHairDiagnostics(player, faceNode);
-			}
+				state.isPreHood, state.isForceOpen, state.hasBodySlot,
+				discovery.allGeoms.size(), discovery.skippedProxies, shouldShowAndFitHair);
 		}
 
 		if (!shouldShowAndFitHair) {
@@ -2843,27 +2447,21 @@ namespace DynamicHelmetHair
 					track.headgearHiddenByExternalMod = false;
 
 					if (state.hasHiddenHairHeadgear) {
-						reHidPartitions = RehidePreviouslyUnhiddenHair(track, discovery.allGeoms);
+						reHidPartitions = RehidePreviouslyUnhiddenHair(track);
 						ClearHoodCulledAccessories(track);
 					} else {
 						RestoreHoodCulledAccessories(track);
 					}
 
 					ClearUnhiddenRecords(track);
-					if (!isPlayer) {
-						g_actorTrackers.erase(it);
-					}
+					if (!isPlayer) g_actorTrackers.erase(it);
 				}
 			}
 
-			if (!isPlayer) {
-				HairSolver::CleanupActor(actorID);
-			}
+			if (!isPlayer) HairSolver::CleanupActor(actorID);
 			if (reHidPartitions > 0 && !a_actor->IsDead()) {
-				if (isPlayer) {
-					HairSolver::CleanupActor(actorID);
-				}
-				a_actor->DoReset3D(false);
+				if (isPlayer) HairSolver::CleanupActor(actorID);
+				RE::ActorQueueNiNodeUpdate(a_actor, false);
 			} else if (isPlayer && !a_fromRetry && !discovery.allGeoms.empty()) {
 				if (auto* player = RE::PlayerCharacter::GetSingleton()) {
 					InspectSmpHairAndStartProbe(player, discovery.allGeoms, "UNEQUIPPED");
@@ -2872,7 +2470,6 @@ namespace DynamicHelmetHair
 			return;
 		}
 
-		// Non-player actors with no hair geometry (e.g., bald or beast race without hair mesh) skip cleanly
 		if (!isPlayer && discovery.allGeoms.empty()) {
 			CleanupActorState(actorID, "UpdateActorHeadgear:NoHairGeoms", false);
 			return;
@@ -2881,11 +2478,8 @@ namespace DynamicHelmetHair
 		const bool preHoodCullMode = state.isPreHood && !state.isForceOpen && (Settings::GetHoodHairMode() == 1);
 		const auto fitFp = ComputeFitFingerprint(a_actor, state.activeHeadgear, state.circlet);
 
-		std::uint32_t dismemberCount = 0;
-		std::uint32_t unculledCount = 0;
-		std::uint32_t culledAccessories = 0;
-		RE::FormID    previousHeadgearID = 0;  // headgear the current hair fit (if any) was built for
-		std::size_t   prunedRecords = 0;
+		RE::FormID  previousHeadgearID = 0;
+		std::size_t prunedRecords = 0;
 		{
 			std::scoped_lock lock(g_trackerMutex);
 			auto&            track = g_actorTrackers[actorID];
@@ -2894,125 +2488,67 @@ namespace DynamicHelmetHair
 			track.activeHeadgearFormID = fitGear->GetFormID();
 			track.activeCircletFormID = (state.circlet && state.circlet != fitGear) ? state.circlet->GetFormID() : 0;
 			track.activeHeadgear3DFingerprint = fitFp;
-			if (!preHoodCullMode) {
-				RestoreHoodCulledAccessories(track);
-			}
+			if (!preHoodCullMode) RestoreHoodCulledAccessories(track);
 
 			track.trackedHairGeoms.clear();
 			track.trackedHairGeoms.reserve(discovery.allGeoms.size());
 
 			for (auto* geom : discovery.allGeoms) {
 				if (ShouldKeepCulledAsHoodAccessory(geom, preHoodCullMode)) {
-					if (!geom->GetAppCulled()) {
-						geom->SetAppCulled(true);
-						++culledAccessories;
-					}
+					if (!RE::GetAppCulled(geom)) RE::SetAppCulled(geom, true);
 					RecordHoodCulledAccessory(track, geom);
 					continue;
 				}
 				if (!state.activeHeadgear) {
 					continue;  // a circlet alone does not hide hair: nothing to unhide or keep visible
 				}
-
 				track.trackedHairGeoms.emplace_back(geom);
-				bool dMod = false;
-				bool cMod = false;
-				if (UnhideHairGeometry(&track, geom, faceNode, actorRoot, dMod, cMod)) {
-					if (dMod) {
-						++dismemberCount;
-					}
-					if (cMod) {
-						++unculledCount;
-					}
-				}
+				bool dMod = false, cMod = false;
+				UnhideHairGeometry(&track, geom, faceNode, actorRoot, dMod, cMod);
 			}
 			track.openHeadgearActive = !track.trackedHairGeoms.empty();
 		}
 
 		if (prunedRecords > 0 && Settings::IsDebugLogging()) {
 			logs::info(
-				"  [Milestone1] Actor 0x{:08X} released {} record(s) of hair objects no longer in its 3D",
-				actorID,
-				prunedRecords);
-		}
-		if ((dismemberCount > 0 || unculledCount > 0 || culledAccessories > 0) && Settings::IsDebugLogging()) {
-			logs::info(
-				"  [Milestone1] Actor 0x{:08X} Unhid hair: dismember={} unculled={} culledAccessories={} (total geoms={})",
-				actorID,
-				dismemberCount,
-				unculledCount,
-				culledAccessories,
-				discovery.allGeoms.size());
+				"  [HeadgearInspector] Actor 0x{:08X}: released {} record(s) of hair objects no longer in its 3D",
+				actorID, prunedRecords);
 		}
 
 		if (isPlayer && !a_fromRetry && Settings::IsDebugLogging()) {
-			for (auto* staticGeom : discovery.staticGeoms) {
-				HairSolver::LogStaticHairLayout(staticGeom);
+			for (auto* geom : discovery.allGeoms) {
+				HairSolver::LogHairLayout(geom);
 			}
 		}
 
-		if (discovery.dynamicShapes.empty() && discovery.staticGeoms.empty()) {
-			// Nothing to fit right now, so drop any fit left from earlier headgear (e.g. the previous hood in a
-			// hood-to-hood swap); otherwise the reapply paths keep pushing that stale fit onto the hair.
+		if (discovery.allGeoms.empty()) {
 			HairSolver::RestoreActorHair(actorID);
-
-			bool armedHairWait = false;
 			{
 				std::scoped_lock lock(g_trackerMutex);
 				if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
 					CancelHelmetRetry(it->second);
-					// No hair under the face node at all: the engine is still reattaching the headpart.
-					if (isPlayer && discovery.allGeoms.empty()) {
-						armedHairWait = ArmHairAttachWait(it->second, fitGear->GetFormID());
-					} else {
-						CancelHairAttachWait(it->second);
-					}
-				}
-			}
-			if (armedHairWait && Settings::IsDebugLogging()) {
-				logs::info(
-					"  [HairAttachWait] Hair not attached yet under '{}' — polling every {:.0f} ms for up to {:.0f} ms",
-					SafeStr(fitGear->GetName()),
-					kHairAttachPollIntervalMs,
-					kMaxHairAttachPolls * kHairAttachPollIntervalMs);
-			}
-			if (isPlayer && !a_fromRetry && !discovery.allGeoms.empty()) {
-				if (auto* player = RE::PlayerCharacter::GetSingleton()) {
-					InspectSmpHairAndStartProbe(
-						player,
-						discovery.allGeoms,
-						std::format("EQUIPPED '{}'", SafeStr(fitGear->GetName())));
+					if (isPlayer) ArmHairAttachWait(it->second, fitGear->GetFormID());
+					else CancelHairAttachWait(it->second);
 				}
 			}
 			return;
 		}
 
-		std::uint32_t hairWaitPolls = 0;
 		{
 			std::scoped_lock lock(g_trackerMutex);
 			if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
-				hairWaitPolls = CancelHairAttachWait(it->second);
+				CancelHairAttachWait(it->second);
 			}
 		}
-		if (hairWaitPolls > 0 && Settings::IsDebugLogging()) {
-			logs::info(
-				"  [HairAttachWait] Hair attached under '{}' after {} poll(s) — fitting now",
-				SafeStr(fitGear->GetName()),
-				hairWaitPolls);
-		}
 
-		// A hair-attach poll also passes a_fromRetry (to keep its repeated calls quiet), but it is not a helmet
-		// 3D retry: if the helmet has no triangles yet it must still start the helmet retry below.
-		const bool fromHelmetRetry =
-			a_fromRetry && !(a_reason && std::string_view(a_reason) == "Retry:HairAttach");
+		const bool fromHelmetRetry = a_fromRetry && !(a_reason && std::string_view(a_reason) == "Retry:HairAttach");
 
 		const auto outcome = HairSolver::ApplyAntiClipping(
 			a_actor,
 			state.activeHeadgear,
 			state.circlet,
 			faceNode,
-			discovery.dynamicShapes,
-			discovery.staticGeoms,
+			discovery.allGeoms,
 			state.isPreHood,
 			state.isForceOpen,
 			state.hasBodySlot);
@@ -3030,109 +2566,63 @@ namespace DynamicHelmetHair
 					track.activeCircletFormID = 0;
 					track.activeHeadgear3DFingerprint = {};
 					track.headgearHiddenByExternalMod = false;
-					reHidPartitions = RehidePreviouslyUnhiddenHair(track, discovery.allGeoms);
+					reHidPartitions = RehidePreviouslyUnhiddenHair(track);
 					ClearHoodCulledAccessories(track);
 					ClearUnhiddenRecords(track);
-					if (!isPlayer) {
-						g_actorTrackers.erase(it);
-					}
+					if (!isPlayer) g_actorTrackers.erase(it);
 				}
 			}
-			if (!isPlayer || reHidPartitions > 0) {
-				HairSolver::CleanupActor(actorID);
-			}
-			if (reHidPartitions > 0 && !a_actor->IsDead()) {
-				a_actor->DoReset3D(false);
-			}
-			if (Settings::IsDebugLogging()) {
-				logs::info(
-					"  [UpdateActorHeadgear] Actor 0x{:08X} '{}' degraded to hidden (iHoodHairMode=0)",
-					actorID,
-					SafeStr(fitGear->GetName()));
-			}
+			if (!isPlayer || reHidPartitions > 0) HairSolver::CleanupActor(actorID);
+			if (reHidPartitions > 0 && !a_actor->IsDead()) RE::ActorQueueNiNodeUpdate(a_actor, false);
 			return;
 		}
 
 		if (outcome == HairSolver::SolveOutcome::kAppliedHoodMode ||
 		    outcome == HairSolver::SolveOutcome::kAppliedOpenHelmet) {
 			if (outcome == HairSolver::SolveOutcome::kAppliedHoodMode) {
-				std::uint32_t postCulledAccessories = 0;
-				{
-					std::scoped_lock lock(g_trackerMutex);
-					if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
-						auto& track = it->second;
-						std::erase_if(track.trackedHairGeoms, [&](const RE::NiPointer<RE::BSGeometry>& a_ptr) {
-							auto* geom = a_ptr.get();
-							if (!geom || HairSolver::HasHeadBone(geom)) {
-								return false;
-							}
-							if (!geom->GetAppCulled()) {
-								geom->SetAppCulled(true);
-								++postCulledAccessories;
-							}
-							RecordHoodCulledAccessory(track, geom);
-							return true;
-						});
-						track.openHeadgearActive = !track.trackedHairGeoms.empty();
-					}
-				}
-				if (postCulledAccessories > 0 && Settings::IsDebugLogging()) {
-					logs::info(
-						"  [HoodMode] Culled {} no-head-bone accessory shape(s) after 3D hood detection",
-						postCulledAccessories);
+				std::scoped_lock lock(g_trackerMutex);
+				if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
+					auto& track = it->second;
+					std::erase_if(track.trackedHairGeoms, [&](const RE::NiRefPtr<RE::NiTriBasedGeom>& a_ptr) {
+						auto* geom = a_ptr.get();
+						if (!geom || HairSolver::HasHeadBone(geom)) return false;
+						if (!RE::GetAppCulled(geom)) RE::SetAppCulled(geom, true);
+						RecordHoodCulledAccessory(track, geom);
+						return true;
+					});
+					track.openHeadgearActive = !track.trackedHairGeoms.empty();
 				}
 			}
-
-			std::uint32_t retryAttemptCount = 0;
 			{
 				std::scoped_lock lock(g_trackerMutex);
 				if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
-					retryAttemptCount = it->second.retryAttempts;
 					it->second.headgearHiddenByExternalMod = false;
 					CancelHelmetRetry(it->second);
 				}
 			}
-
-			if (fromHelmetRetry && Settings::IsDebugLogging()) {
-				logs::info(
-					"  [HelmetRetry] Actor 0x{:08X} '{}' (0x{:08X}) 3D attached on attempt #{}; anti-clipping applied",
-					actorID,
-					SafeStr(fitGear->GetName()),
-					fitGear->GetFormID(),
-					retryAttemptCount);
-			}
-
 			if (isPlayer) {
 				if (auto* player = RE::PlayerCharacter::GetSingleton()) {
 					InspectSmpHairAndStartProbe(
 						player,
 						discovery.allGeoms,
-						std::format("EQUIPPED '{}'", SafeStr(fitGear->GetName())));
+						std::format("EQUIPPED '{}'", SafeStr(fitGear->fullName.GetFullName())));
 				}
 			}
 			return;
 		}
 
-		// Helmet 3D returned 0 triangles (still streaming/attaching, or hidden by external mod like HT2/DAV)
-		const bool fromBipedChange =
-			a_reason && (std::string_view(a_reason).find("Biped3DChanged") != std::string_view::npos);
+		// Helmet 3D returned 0 triangles (still streaming/attaching, or hidden by external mod)
+		const bool fromBipedChange = a_reason && (std::string_view(a_reason).find("Biped3DChanged") != std::string_view::npos);
 		if (!a_fromRetry && fromBipedChange) {
 			HairSolver::RestoreActorHair(actorID);
 			{
 				std::scoped_lock lock(g_trackerMutex);
 				if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
-					auto& track = it->second;
-					track.openHeadgearActive = false;
-					track.headgearHiddenByExternalMod = true;
-					RestoreHoodCulledAccessories(track);
-					CancelHelmetRetry(track);
+					it->second.openHeadgearActive = false;
+					it->second.headgearHiddenByExternalMod = true;
+					RestoreHoodCulledAccessories(it->second);
+					CancelHelmetRetry(it->second);
 				}
-			}
-			if (Settings::IsDebugLogging()) {
-				logs::info(
-					"[Biped3DMonitor] Actor 0x{:08X} '{}' 3D hidden/empty — restored hair",
-					actorID,
-					SafeStr(fitGear->GetName()));
 			}
 			return;
 		}
@@ -3151,48 +2641,22 @@ namespace DynamicHelmetHair
 		}
 
 		if (!fromHelmetRetry) {
-			// The solver bails out before touching the hair when the new headgear has no triangles yet, so a fit
-			// built for different headgear (e.g. a hood's trim when switching to a helmet) would stay on the hair
-			// for the whole retry window. Helmet Toggle 2 hides a newly equipped helmet straight away, so this
-			// window can last until the retries give up. Drop that stale fit now.
 			if (previousHeadgearID != 0 && previousHeadgearID != fitGear->GetFormID()) {
 				HairSolver::RestoreActorHair(actorID);
-				if (Settings::IsDebugLogging()) {
-					logs::info(
-						"  [HelmetRetry] Actor 0x{:08X} dropped hair fit from previous headgear 0x{:08X} while waiting for '{}' 3D",
-						actorID,
-						previousHeadgearID,
-						SafeStr(fitGear->GetName()));
-				}
-			}
-			if (Settings::IsDebugLogging()) {
-				logs::info(
-					"  [HelmetRetry] Actor 0x{:08X} '{}' (0x{:08X}) 3D not attached yet — scheduling up to {} retries (~500 ms)",
-					actorID,
-					SafeStr(fitGear->GetName()),
-					fitGear->GetFormID(),
-					kMaxHelmetRetries);
 			}
 		} else if (currentAttempts >= kMaxHelmetRetries) {
-			const auto formID = fitGear->GetFormID();
-			const auto gearName = SafeStr(fitGear->GetName());
 			{
 				std::scoped_lock lock(g_trackerMutex);
 				if (auto it = g_actorTrackers.find(actorID); it != g_actorTrackers.end()) {
-					auto& track = it->second;
-					track.openHeadgearActive = false;
-					track.headgearHiddenByExternalMod = true;
-					RestoreHoodCulledAccessories(track);
-					CancelHelmetRetry(track);
+					it->second.openHeadgearActive = false;
+					it->second.headgearHiddenByExternalMod = true;
+					RestoreHoodCulledAccessories(it->second);
+					CancelHelmetRetry(it->second);
 				}
 			}
 			HairSolver::RestoreActorHair(actorID);
-			logs::warn(
-				"[HelmetRetry] Gave up after {} attempts — no helmet triangles extracted for actor 0x{:08X} '{}' (0x{:08X}); restored hair",
-				kMaxHelmetRetries,
-				actorID,
-				gearName,
-				formID);
+			logs::warn("[HelmetRetry] Gave up after {} attempts — no helmet triangles extracted for actor 0x{:08X} '{}'; restored hair",
+				kMaxHelmetRetries, actorID, SafeStr(fitGear->fullName.GetFullName()));
 		}
 	}
 }

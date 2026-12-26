@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 hasaryo
-//
-// This file is part of Dynamic Helmet Hair and is licensed under the
-// GNU General Public License v3.0 or later with the CommonLibSSE-NG
-// Modding Exception. See LICENSE.txt and EXCEPTIONS.md for details.
+// Copyright (C) 2026 hasaryo (Skyrim LE backport)
 
+#include "pch.h"
 #include "SMFMenu.h"
 
 #include "HeadgearInspector.h"
-#include "SKSEMenuFramework.h"
 #include "Settings.h"
 
-#include <array>
-#include <chrono>
-#include <cstdio>
-#include <cstring>
-#include <string>
+#ifndef _SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING
+#define _SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING
+#endif
+
+namespace RE
+{
+	class InputEvent;
+}
+#include "smf/SKSEMenuFramework.h"
 
 namespace DynamicHelmetHair::SMFMenu
 {
@@ -24,6 +24,7 @@ namespace DynamicHelmetHair::SMFMenu
 		bool                                  g_buffersInitialized = false;
 		std::array<char, 512>                 g_forceHideBuf{};
 		std::array<char, 512>                 g_forceShowBuf{};
+		std::array<char, 512>                 g_wigKeywordsBuf{};
 		std::chrono::steady_clock::time_point g_saveFeedbackTime{};
 		bool                                  g_saveFeedbackOk = false;
 		bool                                  g_showSaveFeedback = false;
@@ -32,8 +33,10 @@ namespace DynamicHelmetHair::SMFMenu
 		{
 			const auto hideStr = Settings::GetForceHideHairString();
 			const auto showStr = Settings::GetForceShowHairString();
+			const auto wigStr = Settings::GetWigKeywordsString();
 			std::snprintf(g_forceHideBuf.data(), g_forceHideBuf.size(), "%s", hideStr.c_str());
 			std::snprintf(g_forceShowBuf.data(), g_forceShowBuf.size(), "%s", showStr.c_str());
+			std::snprintf(g_wigKeywordsBuf.data(), g_wigKeywordsBuf.size(), "%s", wigStr.c_str());
 			g_buffersInitialized = true;
 		}
 
@@ -46,6 +49,16 @@ namespace DynamicHelmetHair::SMFMenu
 		{
 			if (!g_buffersInitialized) {
 				SyncFilterBuffersFromSettings();
+			}
+
+			// Prominent warning banner if required dependency po3_Tweaks (LE) is missing
+			if (!Po3Tweaks::IsAvailable()) {
+				ImGuiMCP::TextColored(
+					ImGuiMCP::ImVec4(1.0f, 0.35f, 0.25f, 1.0f),
+					"WARNING: po3_Tweaks (LE) was not detected! EditorID heuristics (hoods, wigs, overrides) are degraded.");
+				ImGuiMCP::TextDisabled("Install po3_Tweaks.dll for Skyrim LE to enable full EditorID detection.");
+				ImGuiMCP::Separator();
+				ImGuiMCP::Spacing();
 			}
 
 			// --- General ---
@@ -233,9 +246,13 @@ namespace DynamicHelmetHair::SMFMenu
 			ImGuiMCP::InputText("Force Show Hair", g_forceShowBuf.data(), g_forceShowBuf.size());
 			HelpText("Comma-separated armor names or EditorIDs to always treat as open helmets (full hair).");
 
+			ImGuiMCP::InputText("Wig Keywords", g_wigKeywordsBuf.data(), g_wigKeywordsBuf.size());
+			HelpText("Optional comma-separated tokens to identify custom wig armors by name, EditorID, keyword, or NIF path.");
+
 			if (ImGuiMCP::Button("Apply Filters")) {
 				Settings::SetForceHideHairString(g_forceHideBuf.data());
 				Settings::SetForceShowHairString(g_forceShowBuf.data());
+				Settings::SetWigKeywordsString(g_wigKeywordsBuf.data());
 				HeadgearInspector::RefreshAllActiveActors();
 			}
 
@@ -247,6 +264,7 @@ namespace DynamicHelmetHair::SMFMenu
 			if (ImGuiMCP::Button("Save Settings")) {
 				Settings::SetForceHideHairString(g_forceHideBuf.data());
 				Settings::SetForceShowHairString(g_forceShowBuf.data());
+				Settings::SetWigKeywordsString(g_wigKeywordsBuf.data());
 				g_saveFeedbackOk = Settings::Save();
 				g_saveFeedbackTime = std::chrono::steady_clock::now();
 				g_showSaveFeedback = true;
@@ -289,13 +307,26 @@ namespace DynamicHelmetHair::SMFMenu
 			logs::info("SKSE Menu Framework registration skipped (bEnableSMFMenu=false)");
 			return;
 		}
-		if (!SKSEMenuFramework::IsInstalled()) {
+		const bool    installed = SKSEMenuFramework::IsInstalled();
+		const HMODULE mod = GetMenuFrameworkModule();
+		if (!installed && !mod) {
 			logs::info("SKSE Menu Framework not detected; skipping ImGui menu registration");
+			return;
+		}
+		if (!mod) {
+			logs::warn("SKSEMenuFramework.dll found on disk but not loaded in process; skipping menu registration");
+			return;
+		}
+		auto addFn = GetMenuFrameworkFunction<SKSEMenuFramework::Model::AddSectionItemFunction>("AddSectionItem");
+		if (!addFn) {
+			logs::error("SKSEMenuFramework.dll loaded (0x{:08X}) but AddSectionItem export not found",
+				reinterpret_cast<std::uintptr_t>(mod));
 			return;
 		}
 
 		SKSEMenuFramework::SetSection("Dynamic Helmet Hair");
 		SKSEMenuFramework::AddSectionItem("Settings", RenderSettings);
-		logs::info("Registered Dynamic Helmet Hair menu with SKSE Menu Framework");
+		logs::info("Registered Dynamic Helmet Hair menu with SKSE Menu Framework (module=0x{:08X})",
+			reinterpret_cast<std::uintptr_t>(mod));
 	}
 }

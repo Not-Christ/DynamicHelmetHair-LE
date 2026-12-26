@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 hasaryo
-//
-// This file is part of Dynamic Helmet Hair and is licensed under the
-// GNU General Public License v3.0 or later with the CommonLibSSE-NG
-// Modding Exception. See LICENSE.txt and EXCEPTIONS.md for details.
+// Copyright (C) 2026 hasaryo (Skyrim LE backport)
 
+#include "pch.h"
 #include "Settings.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <format>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -50,10 +49,10 @@ namespace DynamicHelmetHair::Settings
 		constexpr float        kDefaultRimSlopeFactor = 1.8f;
 		constexpr float        kMinRimSlopeFactor = 0.0f;
 		constexpr float        kMaxRimSlopeFactor = 5.0f;
-		constexpr bool         kDefaultHoodHairPhysics = true;
 		constexpr std::int32_t kDefaultHoodHairMode = 1;
 		constexpr std::int32_t kMinHoodHairMode = 0;
 		constexpr std::int32_t kMaxHoodHairMode = 2;
+		constexpr bool         kDefaultHoodHairPhysics = true;
 		constexpr float        kDefaultHoodDrapeThresholdZ = -12.0f;
 		constexpr float        kMinHoodDrapeThresholdZ = -40.0f;
 		constexpr float        kMaxHoodDrapeThresholdZ = 0.0f;
@@ -77,10 +76,9 @@ namespace DynamicHelmetHair::Settings
 		constexpr bool         kDefaultFixFSMPHairPhysics = true;
 		constexpr bool         kDefaultEnableSMFMenu = true;
 		constexpr const char*  kIniPath = "Data/SKSE/Plugins/DynamicHelmetHair.ini";
-		constexpr const char*  kMcmIniPath = "Data/MCM/Settings/DynamicHelmetHair.ini";
-		constexpr const char*  kFsmpJsonPath = "Data/SKSE/Plugins/hdtSkinnedMeshConfigs/configs.json";
-		constexpr const char*  kFsmpUserJsonPath = "Data/SKSE/Plugins/hdtSkinnedMeshConfigs/userconfigs.json";
-		constexpr const char*  kFsmpXmlPath = "Data/SKSE/Plugins/hdtSkinnedMeshConfigs/configs.xml";
+		constexpr const char*  kFsmpJsonRelPath = "Data/SKSE/Plugins/hdtSkinnedMeshConfigs/configs.json";
+		constexpr const char*  kFsmpUserJsonRelPath = "Data/SKSE/Plugins/hdtSkinnedMeshConfigs/userconfigs.json";
+		constexpr const char*  kFsmpXmlRelPath = "Data/SKSE/Plugins/hdtSkinnedMeshConfigs/configs.xml";
 
 		std::atomic<bool>         g_enabled{ kDefaultEnabled };
 		std::atomic<bool>         g_enableNPCs{ kDefaultEnableNPCs };
@@ -200,12 +198,7 @@ namespace DynamicHelmetHair::Settings
 						const float clamped = std::clamp(parsed, a_minVal, a_maxVal);
 						logs::warn(
 							"INI line {}: {}={} out of range [{:.2f}, {:.2f}]; clamped to {:.2f}",
-							a_lineNum,
-							a_keyName,
-							parsed,
-							a_minVal,
-							a_maxVal,
-							clamped);
+							a_lineNum, a_keyName, parsed, a_minVal, a_maxVal, clamped);
 						a_inOutTarget = clamped;
 					} else {
 						a_inOutTarget = parsed;
@@ -234,12 +227,7 @@ namespace DynamicHelmetHair::Settings
 						const std::int32_t clamped = std::clamp(parsed, a_minVal, a_maxVal);
 						logs::warn(
 							"INI line {}: {}={} out of range [{}, {}]; clamped to {}",
-							a_lineNum,
-							a_keyName,
-							parsed,
-							a_minVal,
-							a_maxVal,
-							clamped);
+							a_lineNum, a_keyName, parsed, a_minVal, a_maxVal, clamped);
 						a_inOutTarget = clamped;
 					} else {
 						a_inOutTarget = parsed;
@@ -285,6 +273,19 @@ namespace DynamicHelmetHair::Settings
 				}
 			}
 			return false;
+		}
+
+		std::string JoinPath(std::string_view a_baseDir, const char* a_relPath)
+		{
+			if (a_baseDir.empty()) {
+				return std::string(a_relPath);
+			}
+			std::string out(a_baseDir);
+			if (!out.empty() && out.back() != '/' && out.back() != '\\') {
+				out.push_back('/');
+			}
+			out += a_relPath;
+			return out;
 		}
 	}
 
@@ -356,36 +357,7 @@ namespace DynamicHelmetHair::Settings
 				g_forceShowTokens.clear();
 				g_wigKeywordTokens.clear();
 			}
-			logs::info(
-				"INI not found at '{}'; using defaults (bEnabled={}, bEnableNPCs={}, bFollowersOnly={}, fMaxNPCDistance={:.0f}, fPushMargin={:.2f}, fSmpPushMargin={:.2f}, bLockCoveredSmpHair={}, fSmpLockBlendDistance={:.2f}, bCullCoveredSmpHair={}, fCoveredHairCullDepth={:.2f}, bCloseEarOpenings={}, bHideHairOutsideHelmet={}, bEaseHairAtOpenings={}, fRimFeatherHeight={:.2f}, fRimSlopeFactor={:.2f}, iHoodHairMode={}, bHoodHairPhysics={}, fHoodDrapeThresholdZ={:.1f}, fHoodCutBottomOffsetZ={:.1f}, fHoodCutBackOffset=({:.1f},{:.1f}), fHoodCutFarBackOffsetY={:.1f}, iCircletMode={}, fCircletFeatherHeight={:.2f}, bFixFSMPHairPhysics={}, bDebugLogging={})",
-				kIniPath,
-				enabled,
-				enableNPCs,
-				followersOnly,
-				maxNPCDistance,
-				pushMargin,
-				smpPushMargin,
-				lockCoveredSmpHair,
-				smpLockBlendDistance,
-				cullCoveredSmpHair,
-				coveredHairCullDepth,
-				closeEarOpenings,
-				hideHairOutsideHelmet,
-				easeHairAtOpenings,
-				rimFeatherHeight,
-				rimSlopeFactor,
-				hoodHairMode,
-				hoodHairPhysics,
-				hoodDrapeThresholdZ,
-				hoodCutBottomOffsetZ,
-				hoodCutBackOffsetY,
-				hoodCutBackOffsetZ,
-				hoodCutFarBackOffsetY,
-				circletMode,
-				circletFeatherHeight,
-				fixFSMPHairPhysics,
-				debugLogging);
-			ReloadFromMCM();
+			logs::info("INI not found at '{}'; using defaults", kIniPath);
 			return;
 		}
 
@@ -397,7 +369,6 @@ namespace DynamicHelmetHair::Settings
 			++lineNum;
 			std::string_view line(rawLine);
 
-			// Strip UTF-8 BOM on first line if present
 			if (lineNum == 1 && line.size() >= 3 &&
 			    static_cast<unsigned char>(line[0]) == 0xEF &&
 			    static_cast<unsigned char>(line[1]) == 0xBB &&
@@ -427,127 +398,45 @@ namespace DynamicHelmetHair::Settings
 			const auto key = ToLowerAscii(Trim(line.substr(0, eqPos)));
 			const auto val = Trim(line.substr(eqPos + 1));
 
-			if (key == "benabled") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					enabled = parsedBool;
+			auto parseBool = [&](bool& a_target, const char* a_name) {
+				bool parsed = false;
+				if (TryParseBool(val, parsed)) {
+					a_target = parsed;
 				} else {
-					logs::warn("INI line {}: invalid bEnabled value '{}'; keeping {}", lineNum, val, enabled);
+					logs::warn("INI line {}: invalid {} value '{}'; keeping {}", lineNum, a_name, val, a_target);
 				}
-			} else if (key == "benablenpcs") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					enableNPCs = parsedBool;
-				} else {
-					logs::warn("INI line {}: invalid bEnableNPCs value '{}'; keeping {}", lineNum, val, enableNPCs);
-				}
-			} else if (key == "bfollowersonly") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					followersOnly = parsedBool;
-				} else {
-					logs::warn("INI line {}: invalid bFollowersOnly value '{}'; keeping {}", lineNum, val, followersOnly);
-				}
-			} else if (key == "fmaxnpcdistance") {
-				ParseClampedFloatSetting(val, "fMaxNPCDistance", lineNum, kMinMaxNPCDistance, kMaxMaxNPCDistance, maxNPCDistance);
-			} else if (key == "fpushmargin") {
-				ParseClampedFloatSetting(val, "fPushMargin", lineNum, kMinPushMargin, kMaxPushMargin, pushMargin);
-			} else if (key == "fsmppushmargin") {
-				ParseClampedFloatSetting(val, "fSmpPushMargin", lineNum, kMinSmpPushMargin, kMaxSmpPushMargin, smpPushMargin);
-			} else if (key == "blockcoveredsmphair") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					lockCoveredSmpHair = parsedBool;
-				} else {
-					logs::warn("INI line {}: invalid bLockCoveredSmpHair value '{}'; keeping {}", lineNum, val, lockCoveredSmpHair);
-				}
-			} else if (key == "fsmplockblenddistance") {
-				ParseClampedFloatSetting(val, "fSmpLockBlendDistance", lineNum, kMinSmpLockBlendDistance, kMaxSmpLockBlendDistance, smpLockBlendDistance);
-			} else if (key == "bcullcoveredsmphair") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					cullCoveredSmpHair = parsedBool;
-				} else {
-					logs::warn("INI line {}: invalid bCullCoveredSmpHair value '{}'; keeping {}", lineNum, val, cullCoveredSmpHair);
-				}
-			} else if (key == "fcoveredhairculldepth") {
-				ParseClampedFloatSetting(val, "fCoveredHairCullDepth", lineNum, kMinCoveredHairCullDepth, kMaxCoveredHairCullDepth, coveredHairCullDepth);
-			} else if (key == "bcloseearopenings") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					closeEarOpenings = parsedBool;
-				} else {
-					logs::warn("INI line {}: invalid bCloseEarOpenings value '{}'; keeping {}", lineNum, val, closeEarOpenings);
-				}
-			} else if (key == "bhidehairoutsidehelmet") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					hideHairOutsideHelmet = parsedBool;
-				} else {
-					logs::warn("INI line {}: invalid bHideHairOutsideHelmet value '{}'; keeping {}", lineNum, val, hideHairOutsideHelmet);
-				}
-			} else if (key == "beasehairatopenings") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					easeHairAtOpenings = parsedBool;
-				} else {
-					logs::warn("INI line {}: invalid bEaseHairAtOpenings value '{}'; keeping {}", lineNum, val, easeHairAtOpenings);
-				}
-			} else if (key == "frimfeatherheight") {
-				ParseClampedFloatSetting(val, "fRimFeatherHeight", lineNum, kMinRimFeatherHeight, kMaxRimFeatherHeight, rimFeatherHeight);
-			} else if (key == "frimslopefactor") {
-				ParseClampedFloatSetting(val, "fRimSlopeFactor", lineNum, kMinRimSlopeFactor, kMaxRimSlopeFactor, rimSlopeFactor);
-			} else if (key == "ihoodhairmode") {
-				ParseClampedIntSetting(val, "iHoodHairMode", lineNum, kMinHoodHairMode, kMaxHoodHairMode, hoodHairMode);
-			} else if (key == "bhoodhairphysics") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					hoodHairPhysics = parsedBool;
-				} else {
-					logs::warn("INI line {}: invalid bHoodHairPhysics value '{}'; keeping {}", lineNum, val, hoodHairPhysics);
-				}
-			} else if (key == "fhooddrapethresholdz") {
-				ParseClampedFloatSetting(val, "fHoodDrapeThresholdZ", lineNum, kMinHoodDrapeThresholdZ, kMaxHoodDrapeThresholdZ, hoodDrapeThresholdZ);
-			} else if (key == "fhoodcutbottomoffsetz") {
-				ParseClampedFloatSetting(val, "fHoodCutBottomOffsetZ", lineNum, kMinHoodCutBottomOffsetZ, kMaxHoodCutBottomOffsetZ, hoodCutBottomOffsetZ);
-			} else if (key == "fhoodcutbackoffsety") {
-				ParseClampedFloatSetting(val, "fHoodCutBackOffsetY", lineNum, kMinHoodCutBackOffset, kMaxHoodCutBackOffset, hoodCutBackOffsetY);
-			} else if (key == "fhoodcutbackoffsetz") {
-				ParseClampedFloatSetting(val, "fHoodCutBackOffsetZ", lineNum, kMinHoodCutBackOffset, kMaxHoodCutBackOffset, hoodCutBackOffsetZ);
-			} else if (key == "fhoodcutfarbackoffsety") {
-				ParseClampedFloatSetting(val, "fHoodCutFarBackOffsetY", lineNum, kMinHoodCutFarBackOffsetY, kMaxHoodCutFarBackOffsetY, hoodCutFarBackOffsetY);
-			} else if (key == "icircletmode") {
-				ParseClampedIntSetting(val, "iCircletMode", lineNum, kMinCircletMode, kMaxCircletMode, circletMode);
-			} else if (key == "fcircletfeatherheight") {
-				ParseClampedFloatSetting(val, "fCircletFeatherHeight", lineNum, kMinCircletFeatherHeight, kMaxCircletFeatherHeight, circletFeatherHeight);
-			} else if (key == "sforcehidehair") {
-				forceHideTokens = ParseCommaList(val);
-			} else if (key == "sforceshowhair") {
-				forceShowTokens = ParseCommaList(val);
-			} else if (key == "swigkeywords") {
-				wigKeywordTokens = ParseCommaList(val);
-			} else if (key == "bdebuglogging") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					debugLogging = parsedBool;
-				} else {
-					logs::warn("INI line {}: invalid bDebugLogging value '{}'; keeping {}", lineNum, val, debugLogging);
-				}
-			} else if (key == "bfixfsmphairphysics") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					fixFSMPHairPhysics = parsedBool;
-				} else {
-					logs::warn("INI line {}: invalid bFixFSMPHairPhysics value '{}'; keeping {}", lineNum, val, fixFSMPHairPhysics);
-				}
-			} else if (key == "benablesmfmenu") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					enableSMFMenu = parsedBool;
-				} else {
-					logs::warn("INI line {}: invalid bEnableSMFMenu value '{}'; keeping {}", lineNum, val, enableSMFMenu);
-				}
-			}
+			};
+
+			if (key == "benabled") parseBool(enabled, "bEnabled");
+			else if (key == "benablenpcs") parseBool(enableNPCs, "bEnableNPCs");
+			else if (key == "bfollowersonly") parseBool(followersOnly, "bFollowersOnly");
+			else if (key == "fmaxnpcdistance") ParseClampedFloatSetting(val, "fMaxNPCDistance", lineNum, kMinMaxNPCDistance, kMaxMaxNPCDistance, maxNPCDistance);
+			else if (key == "fpushmargin") ParseClampedFloatSetting(val, "fPushMargin", lineNum, kMinPushMargin, kMaxPushMargin, pushMargin);
+			else if (key == "fsmppushmargin") ParseClampedFloatSetting(val, "fSmpPushMargin", lineNum, kMinSmpPushMargin, kMaxSmpPushMargin, smpPushMargin);
+			else if (key == "blockcoveredsmphair") parseBool(lockCoveredSmpHair, "bLockCoveredSmpHair");
+			else if (key == "fsmplockblenddistance") ParseClampedFloatSetting(val, "fSmpLockBlendDistance", lineNum, kMinSmpLockBlendDistance, kMaxSmpLockBlendDistance, smpLockBlendDistance);
+			else if (key == "bcullcoveredsmphair") parseBool(cullCoveredSmpHair, "bCullCoveredSmpHair");
+			else if (key == "fcoveredhairculldepth") ParseClampedFloatSetting(val, "fCoveredHairCullDepth", lineNum, kMinCoveredHairCullDepth, kMaxCoveredHairCullDepth, coveredHairCullDepth);
+			else if (key == "bcloseearopenings") parseBool(closeEarOpenings, "bCloseEarOpenings");
+			else if (key == "bhidehairoutsidehelmet") parseBool(hideHairOutsideHelmet, "bHideHairOutsideHelmet");
+			else if (key == "beasehairatopenings") parseBool(easeHairAtOpenings, "bEaseHairAtOpenings");
+			else if (key == "frimfeatherheight") ParseClampedFloatSetting(val, "fRimFeatherHeight", lineNum, kMinRimFeatherHeight, kMaxRimFeatherHeight, rimFeatherHeight);
+			else if (key == "frimslopefactor") ParseClampedFloatSetting(val, "fRimSlopeFactor", lineNum, kMinRimSlopeFactor, kMaxRimSlopeFactor, rimSlopeFactor);
+			else if (key == "ihoodhairmode") ParseClampedIntSetting(val, "iHoodHairMode", lineNum, kMinHoodHairMode, kMaxHoodHairMode, hoodHairMode);
+			else if (key == "bhoodhairphysics") parseBool(hoodHairPhysics, "bHoodHairPhysics");
+			else if (key == "fhooddrapethresholdz") ParseClampedFloatSetting(val, "fHoodDrapeThresholdZ", lineNum, kMinHoodDrapeThresholdZ, kMaxHoodDrapeThresholdZ, hoodDrapeThresholdZ);
+			else if (key == "fhoodcutbottomoffsetz") ParseClampedFloatSetting(val, "fHoodCutBottomOffsetZ", lineNum, kMinHoodCutBottomOffsetZ, kMaxHoodCutBottomOffsetZ, hoodCutBottomOffsetZ);
+			else if (key == "fhoodcutbackoffsety") ParseClampedFloatSetting(val, "fHoodCutBackOffsetY", lineNum, kMinHoodCutBackOffset, kMaxHoodCutBackOffset, hoodCutBackOffsetY);
+			else if (key == "fhoodcutbackoffsetz") ParseClampedFloatSetting(val, "fHoodCutBackOffsetZ", lineNum, kMinHoodCutBackOffset, kMaxHoodCutBackOffset, hoodCutBackOffsetZ);
+			else if (key == "fhoodcutfarbackoffsety") ParseClampedFloatSetting(val, "fHoodCutFarBackOffsetY", lineNum, kMinHoodCutFarBackOffsetY, kMaxHoodCutFarBackOffsetY, hoodCutFarBackOffsetY);
+			else if (key == "icircletmode") ParseClampedIntSetting(val, "iCircletMode", lineNum, kMinCircletMode, kMaxCircletMode, circletMode);
+			else if (key == "fcircletfeatherheight") ParseClampedFloatSetting(val, "fCircletFeatherHeight", lineNum, kMinCircletFeatherHeight, kMaxCircletFeatherHeight, circletFeatherHeight);
+			else if (key == "sforcehidehair") forceHideTokens = ParseCommaList(val);
+			else if (key == "sforceshowhair") forceShowTokens = ParseCommaList(val);
+			else if (key == "swigkeywords") wigKeywordTokens = ParseCommaList(val);
+			else if (key == "bdebuglogging") parseBool(debugLogging, "bDebugLogging");
+			else if (key == "bfixfsmphairphysics") parseBool(fixFSMPHairPhysics, "bFixFSMPHairPhysics");
+			else if (key == "benablesmfmenu") parseBool(enableSMFMenu, "bEnableSMFMenu");
 		}
 
 		g_enabled.store(enabled, std::memory_order_release);
@@ -584,168 +473,17 @@ namespace DynamicHelmetHair::Settings
 			g_wigKeywordTokens = std::move(wigKeywordTokens);
 		}
 
-		std::size_t hideCount = 0;
-		std::size_t showCount = 0;
-		{
-			std::scoped_lock lock(g_listMutex);
-			hideCount = g_forceHideTokens.size();
-			showCount = g_forceShowTokens.size();
-		}
-
 		logs::info(
-			"Loaded settings from '{}' (bEnabled={}, bEnableNPCs={}, bFollowersOnly={}, fMaxNPCDistance={:.0f}, fPushMargin={:.2f}, fSmpPushMargin={:.2f}, bLockCoveredSmpHair={}, fSmpLockBlendDistance={:.2f}, bCullCoveredSmpHair={}, fCoveredHairCullDepth={:.2f}, bCloseEarOpenings={}, bHideHairOutsideHelmet={}, bEaseHairAtOpenings={}, fRimFeatherHeight={:.2f}, fRimSlopeFactor={:.2f}, iHoodHairMode={}, bHoodHairPhysics={}, fHoodDrapeThresholdZ={:.1f}, fHoodCutBottomOffsetZ={:.1f}, fHoodCutBackOffset=({:.1f},{:.1f}), fHoodCutFarBackOffsetY={:.1f}, iCircletMode={}, fCircletFeatherHeight={:.2f}, sForceHideHair={} token(s), sForceShowHair={} token(s), bFixFSMPHairPhysics={}, bDebugLogging={})",
-			kIniPath,
-			enabled,
-			enableNPCs,
-			followersOnly,
-			maxNPCDistance,
-			pushMargin,
-			smpPushMargin,
-			lockCoveredSmpHair,
-			smpLockBlendDistance,
-			cullCoveredSmpHair,
-			coveredHairCullDepth,
-			closeEarOpenings,
-			hideHairOutsideHelmet,
-			easeHairAtOpenings,
-			rimFeatherHeight,
-			rimSlopeFactor,
-			hoodHairMode,
-			hoodHairPhysics,
-			hoodDrapeThresholdZ,
-			hoodCutBottomOffsetZ,
-			hoodCutBackOffsetY,
-			hoodCutBackOffsetZ,
-			hoodCutFarBackOffsetY,
-			circletMode,
-			circletFeatherHeight,
-			hideCount,
-			showCount,
-			fixFSMPHairPhysics,
-			debugLogging);
-		ReloadFromMCM();
+			"Loaded settings from '{}' (bEnabled={}, bEnableNPCs={}, bFollowersOnly={}, fMaxNPCDistance={:.0f}, fPushMargin={:.2f}, fSmpPushMargin={:.2f}, bLockCoveredSmpHair={}, bHideHairOutsideHelmet={}, bEaseHairAtOpenings={}, iHoodHairMode={}, bHoodHairPhysics={}, iCircletMode={}, fCircletFeatherHeight={:.2f}, bFixFSMPHairPhysics={}, bDebugLogging={})",
+			kIniPath, enabled, enableNPCs, followersOnly, maxNPCDistance, pushMargin, smpPushMargin,
+			lockCoveredSmpHair, hideHairOutsideHelmet, easeHairAtOpenings, hoodHairMode, hoodHairPhysics, circletMode, circletFeatherHeight, fixFSMPHairPhysics, debugLogging);
 	}
 
-	bool ReloadFromMCM()
-	{
-		std::ifstream file(kMcmIniPath);
-		if (!file.is_open()) {
-			return false;
-		}
-
-		std::string currentSection;
-		std::string rawLine;
-		std::size_t lineNum = 0;
-		bool        foundEnabled = false;
-		bool        foundEnableNPCs = false;
-		bool        foundFollowersOnly = false;
-		bool        mcmEnabled = kDefaultEnabled;
-		bool        mcmEnableNPCs = kDefaultEnableNPCs;
-		bool        mcmFollowersOnly = kDefaultFollowersOnly;
-
-		while (std::getline(file, rawLine)) {
-			++lineNum;
-			std::string_view line(rawLine);
-
-			if (lineNum == 1 && line.size() >= 3 &&
-			    static_cast<unsigned char>(line[0]) == 0xEF &&
-			    static_cast<unsigned char>(line[1]) == 0xBB &&
-			    static_cast<unsigned char>(line[2]) == 0xBF) {
-				line.remove_prefix(3);
-			}
-
-			line = Trim(StripComment(line));
-			if (line.empty()) {
-				continue;
-			}
-
-			if (line.front() == '[' && line.back() == ']') {
-				currentSection = ToLowerAscii(Trim(line.substr(1, line.size() - 2)));
-				continue;
-			}
-
-			if (currentSection != "general") {
-				continue;
-			}
-
-			const auto eqPos = line.find('=');
-			if (eqPos == std::string_view::npos) {
-				continue;
-			}
-
-			const auto key = ToLowerAscii(Trim(line.substr(0, eqPos)));
-			const auto val = Trim(line.substr(eqPos + 1));
-
-			if (key == "benabled") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					mcmEnabled = parsedBool;
-					foundEnabled = true;
-				} else {
-					logs::warn("MCM INI line {}: invalid bEnabled value '{}'", lineNum, val);
-				}
-			} else if (key == "benablenpcs") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					mcmEnableNPCs = parsedBool;
-					foundEnableNPCs = true;
-				} else {
-					logs::warn("MCM INI line {}: invalid bEnableNPCs value '{}'", lineNum, val);
-				}
-			} else if (key == "bfollowersonly") {
-				bool parsedBool = false;
-				if (TryParseBool(val, parsedBool)) {
-					mcmFollowersOnly = parsedBool;
-					foundFollowersOnly = true;
-				} else {
-					logs::warn("MCM INI line {}: invalid bFollowersOnly value '{}'", lineNum, val);
-				}
-			}
-		}
-
-		if (!foundEnabled && !foundEnableNPCs && !foundFollowersOnly) {
-			return false;
-		}
-
-		bool anyChanged = false;
-		if (foundEnabled) {
-			const bool prev = g_enabled.load(std::memory_order_acquire);
-			g_enabled.store(mcmEnabled, std::memory_order_release);
-			if (mcmEnabled != prev) {
-				anyChanged = true;
-			}
-		}
-		if (foundEnableNPCs) {
-			const bool prev = g_enableNPCs.load(std::memory_order_acquire);
-			g_enableNPCs.store(mcmEnableNPCs, std::memory_order_release);
-			if (mcmEnableNPCs != prev) {
-				anyChanged = true;
-			}
-		}
-		if (foundFollowersOnly) {
-			const bool prev = g_followersOnly.load(std::memory_order_acquire);
-			g_followersOnly.store(mcmFollowersOnly, std::memory_order_release);
-			if (mcmFollowersOnly != prev) {
-				anyChanged = true;
-			}
-		}
-
-		if (anyChanged) {
-			logs::info(
-				"[MCM] Loaded from '{}' (bEnabled={}, bEnableNPCs={}, bFollowersOnly={})",
-				kMcmIniPath,
-				g_enabled.load(std::memory_order_acquire),
-				g_enableNPCs.load(std::memory_order_acquire),
-				g_followersOnly.load(std::memory_order_acquire));
-		}
-		return anyChanged;
-	}
-
-	void ApplyFSMPConfigCompatibility()
+	void ApplyFSMPConfigCompatibility(std::string_view a_baseDir)
 	{
 		const bool fixEnabled = IsFixFSMPHairPhysics();
 
-		auto writeFile = [](const char* a_path, const std::string& a_content) {
+		auto writeFile = [](const std::string& a_path, const std::string& a_content) {
 			std::ofstream out(a_path, std::ios::binary | std::ios::trunc);
 			if (!out.is_open()) {
 				return false;
@@ -755,7 +493,7 @@ namespace DynamicHelmetHair::Settings
 			return out.good();
 		};
 
-		auto patchJsonFile = [&](const char* a_path, bool a_insertIfMissing) {
+		auto patchJsonFile = [&](const std::string& a_path, bool a_insertIfMissing) {
 			std::ifstream in(a_path, std::ios::binary);
 			if (!in.is_open()) {
 				return;
@@ -802,15 +540,9 @@ namespace DynamicHelmetHair::Settings
 							if (fixEnabled) {
 								content.replace(pos, valLen, "false");
 								modified = true;
-								logs::info(
-									"[FSMP] Updated '{}' ({}: true -> false) so SMP hair physics stays active under open headgear",
-									a_path,
-									spec.displayKey);
+								logs::info("[FSMP] Updated '{}' ({}: true -> false) so SMP hair physics stays active under open headgear", a_path, spec.displayKey);
 							} else {
-								logs::warn(
-									"[FSMP] '{}' has {}=true; SMP hair will freeze under open headgear unless disabled in FSMP or bFixFSMPHairPhysics=true",
-									a_path,
-									spec.displayKey);
+								logs::warn("[FSMP] '{}' has {}=true; SMP hair will freeze under open headgear unless disabled in FSMP or bFixFSMPHairPhysics=true", a_path, spec.displayKey);
 							}
 						} else if (isFalse) {
 							logs::info("[FSMP] '{}' already has {}=false", a_path, spec.displayKey);
@@ -835,13 +567,14 @@ namespace DynamicHelmetHair::Settings
 			}
 		};
 
-		// 1. FSMP v4.x+ uses configs.json and optional userconfigs.json overrides
-		patchJsonFile(kFsmpJsonPath, true);
-		patchJsonFile(kFsmpUserJsonPath, false);
+		// 1. Modern LE FSMP/Thetys ports using configs.json and optional userconfigs.json overrides
+		patchJsonFile(JoinPath(a_baseDir, kFsmpJsonRelPath), true);
+		patchJsonFile(JoinPath(a_baseDir, kFsmpUserJsonRelPath), false);
 
-		// 2. FSMP v1.x/v2.x (common on 1.5.97) uses configs.xml
+		// 2. Classic 32-bit HDT-SMP and XML-based FSMP configs.xml
 		{
-			std::ifstream in(kFsmpXmlPath, std::ios::binary);
+			const std::string xmlPath = JoinPath(a_baseDir, kFsmpXmlRelPath);
+			std::ifstream     in(xmlPath, std::ios::binary);
 			if (in.is_open()) {
 				std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 				in.close();
@@ -886,18 +619,12 @@ namespace DynamicHelmetHair::Settings
 							if (fixEnabled) {
 								content.replace(innerStart, closePos - innerStart, "false");
 								modified = true;
-								logs::info(
-									"[FSMP] Updated '{}' ({}: true -> false) so SMP hair physics stays active under open headgear",
-									kFsmpXmlPath,
-									tag.label);
+								logs::info("[FSMP] Updated '{}' ({}: true -> false) so SMP hair physics stays active under open headgear", xmlPath, tag.label);
 							} else {
-								logs::warn(
-									"[FSMP] '{}' has {}=true; SMP hair will freeze under open headgear unless disabled in FSMP or bFixFSMPHairPhysics=true",
-									kFsmpXmlPath,
-									tag.label);
+								logs::warn("[FSMP] '{}' has {}=true; SMP hair will freeze under open headgear unless disabled in FSMP or bFixFSMPHairPhysics=true", xmlPath, tag.label);
 							}
 						} else if (EqualsIgnoreCase(innerTrimmed, "false") || innerTrimmed == "0") {
-							logs::info("[FSMP] '{}' already has {}=false", kFsmpXmlPath, tag.label);
+							logs::info("[FSMP] '{}' already has {}=false", xmlPath, tag.label);
 						}
 						break;
 					}
@@ -907,279 +634,95 @@ namespace DynamicHelmetHair::Settings
 						if (smpOpen != std::string::npos) {
 							content.insert(smpOpen + 5, "\n    <disableSMPHairWhenWigEquipped>false</disableSMPHairWhenWigEquipped>");
 							modified = true;
-							logs::info("[FSMP] Inserted <disableSMPHairWhenWigEquipped>false</disableSMPHairWhenWigEquipped> into '{}'", kFsmpXmlPath);
+							logs::info("[FSMP] Inserted <disableSMPHairWhenWigEquipped>false</disableSMPHairWhenWigEquipped> into '{}'", xmlPath);
 						} else if (const auto cfgClose = lower.find("</configs>"); cfgClose != std::string::npos) {
 							content.insert(cfgClose, "  <disableSMPHairWhenWigEquipped>false</disableSMPHairWhenWigEquipped>\n");
 							modified = true;
-							logs::info("[FSMP] Inserted <disableSMPHairWhenWigEquipped>false</disableSMPHairWhenWigEquipped> into '{}'", kFsmpXmlPath);
+							logs::info("[FSMP] Inserted <disableSMPHairWhenWigEquipped>false</disableSMPHairWhenWigEquipped> into '{}'", xmlPath);
 						}
 					}
 				}
 
-				if (modified && !writeFile(kFsmpXmlPath, content)) {
-					logs::warn("[FSMP] Failed to write '{}' with updated FSMP compatibility settings", kFsmpXmlPath);
+				if (modified && !writeFile(xmlPath, content)) {
+					logs::warn("[FSMP] Failed to write '{}' with updated FSMP compatibility settings", xmlPath);
 				}
 			}
 		}
 	}
 
-	bool IsEnabled() noexcept
-	{
-		return g_enabled.load(std::memory_order_acquire);
-	}
-
-	void SetEnabled(bool a_enabled) noexcept
-	{
-		g_enabled.store(a_enabled, std::memory_order_release);
-	}
-
-	bool IsEnableNPCs() noexcept
-	{
-		return g_enableNPCs.load(std::memory_order_acquire);
-	}
-
-	void SetEnableNPCs(bool a_enabled) noexcept
-	{
-		g_enableNPCs.store(a_enabled, std::memory_order_release);
-	}
-
-	bool IsFollowersOnly() noexcept
-	{
-		return g_followersOnly.load(std::memory_order_acquire);
-	}
-
-	void SetFollowersOnly(bool a_followersOnly) noexcept
-	{
-		g_followersOnly.store(a_followersOnly, std::memory_order_release);
-	}
-
-	bool IsEnableSMFMenu() noexcept
-	{
-		return g_enableSMFMenu.load(std::memory_order_acquire);
-	}
-
-	void SetEnableSMFMenu(bool a_enabled) noexcept
-	{
-		g_enableSMFMenu.store(a_enabled, std::memory_order_release);
-	}
-
-	float GetMaxNPCDistance() noexcept
-	{
-		return g_maxNPCDistance.load(std::memory_order_acquire);
-	}
-
-	void SetMaxNPCDistance(float a_value) noexcept
-	{
-		g_maxNPCDistance.store(std::clamp(a_value, kMinMaxNPCDistance, kMaxMaxNPCDistance), std::memory_order_release);
-	}
-
-	float GetPushMargin() noexcept
-	{
-		return g_pushMargin.load(std::memory_order_acquire);
-	}
-
-	void SetPushMargin(float a_value) noexcept
-	{
-		g_pushMargin.store(std::clamp(a_value, kMinPushMargin, kMaxPushMargin), std::memory_order_release);
-	}
-
-	float GetSmpPushMargin() noexcept
-	{
-		return g_smpPushMargin.load(std::memory_order_acquire);
-	}
-
-	void SetSmpPushMargin(float a_value) noexcept
-	{
-		g_smpPushMargin.store(std::clamp(a_value, kMinSmpPushMargin, kMaxSmpPushMargin), std::memory_order_release);
-	}
-
-	bool IsLockCoveredSmpHair() noexcept
-	{
-		return g_lockCoveredSmpHair.load(std::memory_order_acquire);
-	}
-
-	void SetLockCoveredSmpHair(bool a_enabled) noexcept
-	{
-		g_lockCoveredSmpHair.store(a_enabled, std::memory_order_release);
-	}
-
-	float GetSmpLockBlendDistance() noexcept
-	{
-		return g_smpLockBlendDistance.load(std::memory_order_acquire);
-	}
-
-	void SetSmpLockBlendDistance(float a_value) noexcept
-	{
-		g_smpLockBlendDistance.store(std::clamp(a_value, kMinSmpLockBlendDistance, kMaxSmpLockBlendDistance), std::memory_order_release);
-	}
-
-	bool IsCullCoveredSmpHair() noexcept
-	{
-		return g_cullCoveredSmpHair.load(std::memory_order_acquire);
-	}
-
-	void SetCullCoveredSmpHair(bool a_enabled) noexcept
-	{
-		g_cullCoveredSmpHair.store(a_enabled, std::memory_order_release);
-	}
-
-	float GetCoveredHairCullDepth() noexcept
-	{
-		return g_coveredHairCullDepth.load(std::memory_order_acquire);
-	}
-
-	void SetCoveredHairCullDepth(float a_value) noexcept
-	{
-		g_coveredHairCullDepth.store(std::clamp(a_value, kMinCoveredHairCullDepth, kMaxCoveredHairCullDepth), std::memory_order_release);
-	}
-
-	bool IsCloseEarOpenings() noexcept
-	{
-		return g_closeEarOpenings.load(std::memory_order_acquire);
-	}
-
-	void SetCloseEarOpenings(bool a_enabled) noexcept
-	{
-		g_closeEarOpenings.store(a_enabled, std::memory_order_release);
-	}
-
-	bool IsHideHairOutsideHelmet() noexcept
-	{
-		return g_hideHairOutsideHelmet.load(std::memory_order_acquire);
-	}
-
-	void SetHideHairOutsideHelmet(bool a_enabled) noexcept
-	{
-		g_hideHairOutsideHelmet.store(a_enabled, std::memory_order_release);
-	}
-
-	bool IsEaseHairAtOpenings() noexcept
-	{
-		return g_easeHairAtOpenings.load(std::memory_order_acquire);
-	}
-
-	void SetEaseHairAtOpenings(bool a_enabled) noexcept
-	{
-		g_easeHairAtOpenings.store(a_enabled, std::memory_order_release);
-	}
-
-	float GetRimFeatherHeight() noexcept
-	{
-		return g_rimFeatherHeight.load(std::memory_order_acquire);
-	}
-
-	void SetRimFeatherHeight(float a_value) noexcept
-	{
-		g_rimFeatherHeight.store(std::clamp(a_value, kMinRimFeatherHeight, kMaxRimFeatherHeight), std::memory_order_release);
-	}
-
-	float GetRimSlopeFactor() noexcept
-	{
-		return g_rimSlopeFactor.load(std::memory_order_acquire);
-	}
-
-	void SetRimSlopeFactor(float a_value) noexcept
-	{
-		g_rimSlopeFactor.store(std::clamp(a_value, kMinRimSlopeFactor, kMaxRimSlopeFactor), std::memory_order_release);
-	}
-
-	bool IsHoodHairPhysics() noexcept
-	{
-		return g_hoodHairPhysics.load(std::memory_order_acquire);
-	}
-
-	void SetHoodHairPhysics(bool a_enabled) noexcept
-	{
-		g_hoodHairPhysics.store(a_enabled, std::memory_order_release);
-	}
-
-	std::int32_t GetHoodHairMode() noexcept
-	{
-		return g_hoodHairMode.load(std::memory_order_acquire);
-	}
-
-	void SetHoodHairMode(std::int32_t a_mode) noexcept
-	{
-		g_hoodHairMode.store(std::clamp(a_mode, kMinHoodHairMode, kMaxHoodHairMode), std::memory_order_release);
-	}
-
-	float GetHoodDrapeThresholdZ() noexcept
-	{
-		return g_hoodDrapeThresholdZ.load(std::memory_order_acquire);
-	}
-
-	float GetHoodCutBottomOffsetZ() noexcept
-	{
-		return g_hoodCutBottomOffsetZ.load(std::memory_order_acquire);
-	}
-
-	float GetHoodCutBackOffsetY() noexcept
-	{
-		return g_hoodCutBackOffsetY.load(std::memory_order_acquire);
-	}
-
-	float GetHoodCutBackOffsetZ() noexcept
-	{
-		return g_hoodCutBackOffsetZ.load(std::memory_order_acquire);
-	}
-
-	float GetHoodCutFarBackOffsetY() noexcept
-	{
-		return g_hoodCutFarBackOffsetY.load(std::memory_order_acquire);
-	}
-
-	std::int32_t GetCircletMode() noexcept
-	{
-		return g_circletMode.load(std::memory_order_acquire);
-	}
-
-	void SetCircletMode(std::int32_t a_mode) noexcept
-	{
-		g_circletMode.store(std::clamp(a_mode, kMinCircletMode, kMaxCircletMode), std::memory_order_release);
-	}
-
-	float GetCircletFeatherHeight() noexcept
-	{
-		return g_circletFeatherHeight.load(std::memory_order_acquire);
-	}
-
-	void SetCircletFeatherHeight(float a_value) noexcept
-	{
-		g_circletFeatherHeight.store(std::clamp(a_value, kMinCircletFeatherHeight, kMaxCircletFeatherHeight), std::memory_order_release);
-	}
+	bool         IsEnabled() noexcept { return g_enabled.load(std::memory_order_acquire); }
+	void         SetEnabled(bool a_enabled) noexcept { g_enabled.store(a_enabled, std::memory_order_release); }
+	bool         IsEnableNPCs() noexcept { return g_enableNPCs.load(std::memory_order_acquire); }
+	void         SetEnableNPCs(bool a_enabled) noexcept { g_enableNPCs.store(a_enabled, std::memory_order_release); }
+	bool         IsFollowersOnly() noexcept { return g_followersOnly.load(std::memory_order_acquire); }
+	void         SetFollowersOnly(bool a_followersOnly) noexcept { g_followersOnly.store(a_followersOnly, std::memory_order_release); }
+	bool         IsEnableSMFMenu() noexcept { return g_enableSMFMenu.load(std::memory_order_acquire); }
+	void         SetEnableSMFMenu(bool a_enabled) noexcept { g_enableSMFMenu.store(a_enabled, std::memory_order_release); }
+	float        GetMaxNPCDistance() noexcept { return g_maxNPCDistance.load(std::memory_order_acquire); }
+	void         SetMaxNPCDistance(float a_value) noexcept { g_maxNPCDistance.store(std::clamp(a_value, kMinMaxNPCDistance, kMaxMaxNPCDistance), std::memory_order_release); }
+	float        GetPushMargin() noexcept { return g_pushMargin.load(std::memory_order_acquire); }
+	void         SetPushMargin(float a_value) noexcept { g_pushMargin.store(std::clamp(a_value, kMinPushMargin, kMaxPushMargin), std::memory_order_release); }
+	float        GetSmpPushMargin() noexcept { return g_smpPushMargin.load(std::memory_order_acquire); }
+	void         SetSmpPushMargin(float a_value) noexcept { g_smpPushMargin.store(std::clamp(a_value, kMinSmpPushMargin, kMaxSmpPushMargin), std::memory_order_release); }
+	bool         IsLockCoveredSmpHair() noexcept { return g_lockCoveredSmpHair.load(std::memory_order_acquire); }
+	void         SetLockCoveredSmpHair(bool a_enabled) noexcept { g_lockCoveredSmpHair.store(a_enabled, std::memory_order_release); }
+	float        GetSmpLockBlendDistance() noexcept { return g_smpLockBlendDistance.load(std::memory_order_acquire); }
+	void         SetSmpLockBlendDistance(float a_value) noexcept { g_smpLockBlendDistance.store(std::clamp(a_value, kMinSmpLockBlendDistance, kMaxSmpLockBlendDistance), std::memory_order_release); }
+	bool         IsCullCoveredSmpHair() noexcept { return g_cullCoveredSmpHair.load(std::memory_order_acquire); }
+	void         SetCullCoveredSmpHair(bool a_enabled) noexcept { g_cullCoveredSmpHair.store(a_enabled, std::memory_order_release); }
+	float        GetCoveredHairCullDepth() noexcept { return g_coveredHairCullDepth.load(std::memory_order_acquire); }
+	void         SetCoveredHairCullDepth(float a_value) noexcept { g_coveredHairCullDepth.store(std::clamp(a_value, kMinCoveredHairCullDepth, kMaxCoveredHairCullDepth), std::memory_order_release); }
+	bool         IsCloseEarOpenings() noexcept { return g_closeEarOpenings.load(std::memory_order_acquire); }
+	void         SetCloseEarOpenings(bool a_enabled) noexcept { g_closeEarOpenings.store(a_enabled, std::memory_order_release); }
+	bool         IsHideHairOutsideHelmet() noexcept { return g_hideHairOutsideHelmet.load(std::memory_order_acquire); }
+	void         SetHideHairOutsideHelmet(bool a_enabled) noexcept { g_hideHairOutsideHelmet.store(a_enabled, std::memory_order_release); }
+	bool         IsEaseHairAtOpenings() noexcept { return g_easeHairAtOpenings.load(std::memory_order_acquire); }
+	void         SetEaseHairAtOpenings(bool a_enabled) noexcept { g_easeHairAtOpenings.store(a_enabled, std::memory_order_release); }
+	float        GetRimFeatherHeight() noexcept { return g_rimFeatherHeight.load(std::memory_order_acquire); }
+	void         SetRimFeatherHeight(float a_value) noexcept { g_rimFeatherHeight.store(std::clamp(a_value, kMinRimFeatherHeight, kMaxRimFeatherHeight), std::memory_order_release); }
+	float        GetRimSlopeFactor() noexcept { return g_rimSlopeFactor.load(std::memory_order_acquire); }
+	void         SetRimSlopeFactor(float a_value) noexcept { g_rimSlopeFactor.store(std::clamp(a_value, kMinRimSlopeFactor, kMaxRimSlopeFactor), std::memory_order_release); }
+	std::int32_t GetHoodHairMode() noexcept { return g_hoodHairMode.load(std::memory_order_acquire); }
+	void         SetHoodHairMode(std::int32_t a_mode) noexcept { g_hoodHairMode.store(std::clamp(a_mode, kMinHoodHairMode, kMaxHoodHairMode), std::memory_order_release); }
+	bool         IsHoodHairPhysics() noexcept { return g_hoodHairPhysics.load(std::memory_order_acquire); }
+	void         SetHoodHairPhysics(bool a_enabled) noexcept { g_hoodHairPhysics.store(a_enabled, std::memory_order_release); }
+	float        GetHoodDrapeThresholdZ() noexcept { return g_hoodDrapeThresholdZ.load(std::memory_order_acquire); }
+	float        GetHoodCutBottomOffsetZ() noexcept { return g_hoodCutBottomOffsetZ.load(std::memory_order_acquire); }
+	float        GetHoodCutBackOffsetY() noexcept { return g_hoodCutBackOffsetY.load(std::memory_order_acquire); }
+	float        GetHoodCutBackOffsetZ() noexcept { return g_hoodCutBackOffsetZ.load(std::memory_order_acquire); }
+	float        GetHoodCutFarBackOffsetY() noexcept { return g_hoodCutFarBackOffsetY.load(std::memory_order_acquire); }
+	std::int32_t GetCircletMode() noexcept { return g_circletMode.load(std::memory_order_acquire); }
+	void         SetCircletMode(std::int32_t a_mode) noexcept { g_circletMode.store(std::clamp(a_mode, kMinCircletMode, kMaxCircletMode), std::memory_order_release); }
+	float        GetCircletFeatherHeight() noexcept { return g_circletFeatherHeight.load(std::memory_order_acquire); }
+	void         SetCircletFeatherHeight(float a_value) noexcept { g_circletFeatherHeight.store(std::clamp(a_value, kMinCircletFeatherHeight, kMaxCircletFeatherHeight), std::memory_order_release); }
 
 	std::string GetForceHideHairString()
 	{
 		std::scoped_lock lock(g_listMutex);
 		return JoinCommaList(g_forceHideTokens);
 	}
-
 	void SetForceHideHairString(std::string_view a_csv)
 	{
 		auto parsed = ParseCommaList(a_csv);
 		std::scoped_lock lock(g_listMutex);
 		g_forceHideTokens = std::move(parsed);
 	}
-
 	std::string GetForceShowHairString()
 	{
 		std::scoped_lock lock(g_listMutex);
 		return JoinCommaList(g_forceShowTokens);
 	}
-
 	void SetForceShowHairString(std::string_view a_csv)
 	{
 		auto parsed = ParseCommaList(a_csv);
 		std::scoped_lock lock(g_listMutex);
 		g_forceShowTokens = std::move(parsed);
 	}
-
 	std::string GetWigKeywordsString()
 	{
 		std::scoped_lock lock(g_listMutex);
 		return JoinCommaList(g_wigKeywordTokens);
 	}
-
 	void SetWigKeywordsString(std::string_view a_csv)
 	{
 		auto parsed = ParseCommaList(a_csv);
@@ -1192,33 +735,21 @@ namespace DynamicHelmetHair::Settings
 		std::scoped_lock lock(g_listMutex);
 		return ContainsToken(a_name, g_forceHideTokens) || ContainsToken(a_editorID, g_forceHideTokens);
 	}
-
 	bool MatchesForceShowHair(std::string_view a_name, std::string_view a_editorID)
 	{
 		std::scoped_lock lock(g_listMutex);
 		return ContainsToken(a_name, g_forceShowTokens) || ContainsToken(a_editorID, g_forceShowTokens);
 	}
-
 	bool MatchesCustomWigToken(std::string_view a_text)
 	{
 		std::scoped_lock lock(g_listMutex);
 		return ContainsToken(a_text, g_wigKeywordTokens);
 	}
 
-	bool IsDebugLogging() noexcept
-	{
-		return g_debugLogging.load(std::memory_order_acquire);
-	}
-
-	void SetDebugLogging(bool a_enabled) noexcept
-	{
-		g_debugLogging.store(a_enabled, std::memory_order_release);
-	}
-
-	bool IsFixFSMPHairPhysics() noexcept
-	{
-		return g_fixFSMPHairPhysics.load(std::memory_order_acquire);
-	}
+	bool IsDebugLogging() noexcept { return g_debugLogging.load(std::memory_order_acquire); }
+	void SetDebugLogging(bool a_enabled) noexcept { g_debugLogging.store(a_enabled, std::memory_order_release); }
+	bool IsFixFSMPHairPhysics() noexcept { return g_fixFSMPHairPhysics.load(std::memory_order_acquire); }
+	void SetFixFSMPHairPhysics(bool a_enabled) noexcept { g_fixFSMPHairPhysics.store(a_enabled, std::memory_order_release); }
 
 	void ResetToDefaults()
 	{

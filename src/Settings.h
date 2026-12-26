@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 hasaryo
-//
-// This file is part of Dynamic Helmet Hair and is licensed under the
-// GNU General Public License v3.0 or later with the CommonLibSSE-NG
-// Modding Exception. See LICENSE.txt and EXCEPTIONS.md for details.
+// Copyright (C) 2026 hasaryo (Skyrim LE backport)
 
 #pragma once
 
@@ -14,10 +10,12 @@
 namespace DynamicHelmetHair::Settings
 {
 	void Load();
-	bool ReloadFromMCM();
 	bool Save();
 	void ResetToDefaults();
-	void ApplyFSMPConfigCompatibility();
+
+	// Preserved 100% intact for classic 32-bit HDT-SMP (configs.xml) and modern LE FSMP/Thetys ports
+	// (configs.json, userconfigs.json, configs.xml). Optional a_baseDir allows unit testing against fixtures.
+	void ApplyFSMPConfigCompatibility(std::string_view a_baseDir = "");
 
 	[[nodiscard]] bool         IsEnabled() noexcept;
 	void                       SetEnabled(bool a_enabled) noexcept;
@@ -77,4 +75,5 @@ namespace DynamicHelmetHair::Settings
 	[[nodiscard]] bool         IsDebugLogging() noexcept;
 	void                       SetDebugLogging(bool a_enabled) noexcept;
 	[[nodiscard]] bool         IsFixFSMPHairPhysics() noexcept;
+	void                       SetFixFSMPHairPhysics(bool a_enabled) noexcept;
 }
